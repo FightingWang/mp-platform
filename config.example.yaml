@@ -163,11 +163,20 @@ ai:
   compose_queue_max_pending_per_user: ${AI_COMPOSE_QUEUE_MAX_PENDING_PER_USER:-30}
   # 平台统一 AI 服务配置（前端用户无需填写 API Key）
   provider:
-    base_url: ${AI_PROVIDER_BASE_URL:-https://api.moonshot.cn/v1}
-    model_name: ${AI_PROVIDER_MODEL_NAME:-kimi-k2.5}
+    base_url: ${AI_PROVIDER_BASE_URL:-}
+    model_name: ${AI_PROVIDER_MODEL_NAME:-}
     api_key: ${AI_PROVIDER_API_KEY:-}
     temperature: ${AI_PROVIDER_TEMPERATURE:-70}
+    timeout_seconds: ${AI_PROVIDER_TIMEOUT_SECONDS:-180}
+    max_retry: ${AI_PROVIDER_MAX_RETRY:-0}
     force_platform: ${AI_PROVIDER_FORCE_PLATFORM:-True}
+  modelscope:
+    api_token: ${MODELSCOPE_API_TOKEN:-}
+    base_url: ${MODELSCOPE_BASE_URL:-https://api-inference.modelscope.cn/v1}
+    default_model: ${MODELSCOPE_DEFAULT_MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507}
+    timeout_seconds: ${MODELSCOPE_TIMEOUT_SECONDS:-60}
+    max_retry: ${MODELSCOPE_MAX_RETRY:-1}
+    max_tokens: ${MODELSCOPE_MAX_TOKENS:-8192}
   jimeng:
     # 生图通道：local（本地 jimeng-api 容器）/ api（AK/SK 直连）
     channel: ${JIMENG_CHANNEL:-local}
@@ -189,6 +198,14 @@ ai:
     fallback_req_keys: ${JIMENG_FALLBACK_REQ_KEYS:-jimeng_t2i_v30}
     scale: ${JIMENG_SCALE:-0.5}
     max_retries: ${JIMENG_MAX_RETRIES:-20}
+
+hot_topic:
+  # DailyHotApi 基础地址，默认使用公开热榜聚合接口
+  dailyhot_base_url: ${HOT_TOPIC_DAILYHOT_BASE_URL:-https://api-hot.imsyy.top}
+  # 热点采集间隔，默认每 1 小时
+  collect_interval_seconds: ${HOT_TOPIC_COLLECT_INTERVAL_SECONDS:-3600}
+  # 单源采集请求超时
+  collect_timeout_seconds: ${HOT_TOPIC_COLLECT_TIMEOUT_SECONDS:-12}
 
 billing:
   # 订阅到期扫描间隔（秒）

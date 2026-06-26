@@ -1,21 +1,27 @@
 
-FROM  --platform=$BUILDPLATFORM ghcr.io/rachelos/base-full:latest as werss-base
-#
+FROM --platform=$BUILDPLATFORM ghcr.io/rachelos/base-full:latest as werss-base
 
-ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-# ENV PIP_INDEX_URL=https://mirrors.huaweicloud.com/repository/pypi/simple
+FROM node:20-alpine AS frontend-build
+WORKDIR /ui
+COPY web_ui/package*.json ./
+RUN npm install
+COPY web_ui/ ./
+RUN npm run build
 
-# 复制Python依赖文件
 FROM werss-base
-COPY requirements.txt .
-# 安装系统依赖
+ENV PIP_INDEX_URL=https://pypi.org/simple
+# ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
 WORKDIR /app
+COPY requirements.txt .
+RUN python3 -m pip install --no-cache-dir -r requirements.txt
+RUN python3 -m playwright install chromium
 RUN echo "1.0.$(date +%Y%m%d.%H%M)">>docker_version.txt
-# 复制后端代码
-ADD ./config.example.yaml  ./config.yaml
-ADD . .
-RUN chmod +x install.sh
-RUN chmod +x start.sh
-# 暴露端口
+COPY . .
+COPY --from=frontend-build /ui/dist/ /app/static/
+RUN rm -f install.sh start.sh \
+    && cp config.example.yaml config.yaml \
+    && sed -i 's/\r$//' script/start.sh script/deploy.sh \
+    && chmod +x script/start.sh script/deploy.sh
 EXPOSE 8001
-CMD ["bash", "start.sh"]
+CMD ["bash", "script/deploy.sh", "container-start"]

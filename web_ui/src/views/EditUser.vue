@@ -76,25 +76,10 @@
 
         <a-divider orientation="left">公众号接口配置</a-divider>
         <a-alert style="margin-bottom: 12px;" type="info">
-          这里填写公众号 AppID / AppSecret 后，AI 草稿同步会自动读取；未填写时，同步会提示先到个人中心配置。
+          公众号 AppID / AppSecret 已迁移到发布账号管理。个人中心不再回显或保存 AppSecret，可在发布账号管理中维护多个公众号并设置默认账号。
         </a-alert>
-        <a-form-item label="公众号 AppID">
-          <a-input
-            v-model="form.wechat_app_id"
-            placeholder="wx..."
-            allow-clear
-          />
-        </a-form-item>
-        <a-form-item label="公众号 AppSecret">
-          <a-input-password
-            v-model="form.wechat_app_secret"
-            placeholder="留空表示不修改"
-            allow-clear
-          />
-          <div class="muted-tip">
-            已配置状态：{{ form.wechat_app_secret_set ? '已设置' : '未设置' }}
-          </div>
-          <a-checkbox v-model="form.clear_wechat_app_secret">清空已保存的 AppSecret</a-checkbox>
+        <a-form-item label="公众号发布账号">
+          <a-button type="outline" @click="goWechatAccounts">前往发布账号管理</a-button>
         </a-form-item>
         
         <a-divider orientation="left">CSDN 自动发布配置</a-divider>
@@ -145,10 +130,6 @@ const form = ref({
   nickname: '',
   email: '',
   avatar: '',
-  wechat_app_id: '',
-  wechat_app_secret: '',
-  wechat_app_secret_set: false,
-  clear_wechat_app_secret: false,
 })
 
 const rules = {
@@ -206,10 +187,6 @@ const fetchUserInfo = async () => {
       nickname: res.nickname || res.username,
       email: res.email || '',
       avatar: res.avatar,
-      wechat_app_id: res.wechat_app_id || '',
-      wechat_app_secret: '',
-      wechat_app_secret_set: !!res.wechat_app_secret_set,
-      clear_wechat_app_secret: false,
     }
     // 加载 CSDN 授权状态（http 拦截器已解包，res 直接是 CsdnAuthStatus）
     try {
@@ -226,11 +203,14 @@ const fetchUserInfo = async () => {
 }
 
 const handleSubmit = async () => {
-    let response=await updateUserInfo(form.value)
+    const response = await updateUserInfo({
+      username: form.value.username,
+      nickname: form.value.nickname,
+      email: form.value.email,
+      avatar: form.value.avatar,
+    })
     if (response.code === 0){
       Message.success(response?.message || '更新成功')
-      form.value.wechat_app_secret = ''
-      form.value.clear_wechat_app_secret = false
       await fetchUserInfo()
     }
 }
@@ -241,6 +221,10 @@ const resetForm = () => {
 
 const goBack = () => {
   router.go(-1)
+}
+
+const goWechatAccounts = () => {
+  router.push('/wechat/mp')
 }
 
 onMounted(() => {

@@ -28,6 +28,8 @@ from apis.billing import router as billing_router
 from apis.analytics import router as analytics_router
 from apis.notice import router as notice_router
 from apis.csdn import router as csdn_router
+from apis.wechat_accounts import router as wechat_accounts_router
+from apis.hot_topic import router as hot_topic_router
 from views import router as views_router
 import apis
 import os
@@ -180,6 +182,8 @@ api_router.include_router(billing_router)
 api_router.include_router(analytics_router)
 api_router.include_router(notice_router)
 api_router.include_router(csdn_router)
+api_router.include_router(wechat_accounts_router)
+api_router.include_router(hot_topic_router)
 
 resource_router = APIRouter(prefix="/static")
 resource_router.include_router(res_router)

@@ -358,9 +358,12 @@ class Wx:
             # context = browser.new_context()
             # page = context.new_page()
             # page.goto(self.WX_LOGIN)
-            # 等待页面完全加载
+            # 微信登录页存在长连接/轮询，networkidle 可能一直等不到；二维码元素可用即可继续。
             print_info("正在加载登录页面...")
-            page.wait_for_load_state("networkidle")
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception as e:
+                print_warning(f"登录页面未进入 networkidle，继续等待二维码元素: {str(e)}")
             
             # 定位二维码区域
             qr_tag=".login__type__container__scan__qrcode"

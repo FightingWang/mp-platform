@@ -244,6 +244,10 @@ class MessageTaskCreate(BaseModel):
     auto_compose_instruction: str = ""
     auto_compose_topk: int = 1
     auto_compose_wechat_mode: str = "draft_only"
+    wechat_account_id: str = ""
+    target_wechat_account_id: str = ""
+    auto_compose_wechat_account_id: str = ""
+    wechat_publish_account_id: str = ""
     csdn_publish_enabled: int = 0
     csdn_publish_topk: int = 3
     task_type: str = 'crawl'
@@ -271,6 +275,13 @@ async def create_message_task(
     db=DB.get_session()
     try:
         import json as _json
+        wechat_account_id = str(
+            task_data.auto_compose_wechat_account_id
+            or task_data.wechat_account_id
+            or task_data.target_wechat_account_id
+            or task_data.wechat_publish_account_id
+            or ""
+        ).strip()
         db_task = MessageTask(
             id=str(uuid.uuid4()),
             owner_id=_owner(current_user),
@@ -285,6 +296,7 @@ async def create_message_task(
             auto_compose_instruction=str(task_data.auto_compose_instruction or "").strip(),
             auto_compose_topk=max(1, int(task_data.auto_compose_topk or 1)),
             auto_compose_wechat_mode=task_data.auto_compose_wechat_mode if task_data.auto_compose_wechat_mode in ("draft_only", "draft_and_publish") else "draft_only",
+            auto_compose_wechat_account_id=wechat_account_id,
             csdn_publish_enabled=1 if int(task_data.csdn_publish_enabled or 0) else 0,
             csdn_publish_topk=max(1, int(task_data.csdn_publish_topk or 3)),
             task_type=str(task_data.task_type or 'crawl').strip() or 'crawl',
@@ -346,11 +358,19 @@ async def update_message_task(
         if task_data.name is not None:
             db_task.name = task_data.name
         import json as _json
+        wechat_account_id = str(
+            task_data.auto_compose_wechat_account_id
+            or task_data.wechat_account_id
+            or task_data.target_wechat_account_id
+            or task_data.wechat_publish_account_id
+            or ""
+        ).strip()
         db_task.auto_compose_sync_enabled = 1 if int(task_data.auto_compose_sync_enabled or 0) else 0
         db_task.auto_compose_platform = str(task_data.auto_compose_platform or "wechat").strip().lower() or "wechat"
         db_task.auto_compose_instruction = str(task_data.auto_compose_instruction or "").strip()
         db_task.auto_compose_topk = max(1, int(task_data.auto_compose_topk or 1))
         db_task.auto_compose_wechat_mode = task_data.auto_compose_wechat_mode if task_data.auto_compose_wechat_mode in ("draft_only", "draft_and_publish") else "draft_only"
+        db_task.auto_compose_wechat_account_id = wechat_account_id
         db_task.csdn_publish_enabled = 1 if int(task_data.csdn_publish_enabled or 0) else 0
         db_task.csdn_publish_topk = max(1, int(task_data.csdn_publish_topk or 3))
         db_task.publish_platforms = _json.dumps(task_data.publish_platforms or [], ensure_ascii=False)

@@ -34,6 +34,7 @@ class MessageTask(Base):
     auto_compose_topk = Column(Integer, default=1)  # 公众号topk检查篇数
     auto_compose_published_ids = Column(Text, default="[]")  # 已创作/推送文章ID列表(JSON)
     auto_compose_wechat_mode = Column(String(32), default="draft_only")  # "draft_only" | "draft_and_publish"
+    auto_compose_wechat_account_id = Column(String(255), default="")  # 目标公众号发布账号ID
     csdn_publish_enabled = Column(Integer, default=0)  # 是否启用CSDN推送
     csdn_publish_topk = Column(Integer, default=3)  # CSDN推送检查topk篇数
     csdn_published_ids = Column(Text, default="[]")  # 已推送CSDN的文章ID列表(JSON)
@@ -45,3 +46,11 @@ class MessageTask(Base):
     created_at = Column(DateTime)
     # 定义更新时间字段，默认值为当前 UTC 时间，更新时自动更新为当前时间
     updated_at = Column(DateTime )
+
+    @property
+    def wechat_publish_account_id(self):
+        return self.auto_compose_wechat_account_id
+
+    @wechat_publish_account_id.setter
+    def wechat_publish_account_id(self, value):
+        self.auto_compose_wechat_account_id = str(value or "").strip()

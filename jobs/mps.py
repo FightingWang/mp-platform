@@ -169,6 +169,13 @@ def _record_title_published(session, owner_id: str, platform: str, title: str,
     session.commit()
 
 
+def _submit_wechat_freepublish(wechat_app_id: str, wechat_app_secret: str, owner_id: str, media_id: str) -> str:
+    from core.wechat_draft_service import WeChatDraftService
+
+    svc = WeChatDraftService(wechat_app_id, wechat_app_secret, owner_id)
+    return svc.freepublish_submit(media_id)
+
+
 def _run_auto_compose_sync(task: MessageTask, mps: list[Feed]) -> str:
     enabled = int(getattr(task, "auto_compose_sync_enabled", 0) or 0)
     if enabled != 1:
@@ -203,6 +210,7 @@ def _run_auto_compose_sync(task: MessageTask, mps: list[Feed]) -> str:
         )
         from core.plan_service import consume_ai_usage, validate_ai_action
         from core.models.message_task import MessageTask as MessageTaskModel
+        from core.wechat_publish_account_service import resolve_wechat_publish_credentials
 
         topk = max(1, int(getattr(task, "auto_compose_topk", 1) or 1))
         feed_ids = [str(getattr(m, "id", "") or "").strip() for m in mps]
@@ -363,24 +371,40 @@ def _run_auto_compose_sync(task: MessageTask, mps: list[Feed]) -> str:
             },
         )
 
-        wechat_app_id = str(getattr(user, "wechat_app_id", "") or "").strip()
-        wechat_app_secret = str(getattr(user, "wechat_app_secret", "") or "").strip()
-        log_event(logger, E.AI_PUBLISH_START, task_id=str(task.id or ""), mp=mp_name, draft_id=str(local_draft.get("id") or "")[:8])
-        synced, message, raw = publish_batch_to_wechat_draft(
-            [
-                {
-                    "title": str(article.title or "AI 创作草稿").strip(),
-                    "content": draft_text,
-                    "digest": "",
-                    "author": "",
-                    "cover_url": cover_url,
-                }
-            ],
-            owner_id=owner_id,
+        credential = resolve_wechat_publish_credentials(
             session=session,
-            wechat_app_id=wechat_app_id,
-            wechat_app_secret=wechat_app_secret,
+            owner_id=owner_id,
+            user=user,
+            account_id=str(
+                getattr(task, "auto_compose_wechat_account_id", "")
+                or getattr(task, "wechat_publish_account_id", "")
+                or ""
+            ).strip(),
         )
+        wechat_app_id = credential.app_id
+        wechat_app_secret = credential.app_secret
+        raw = {}
+        if not credential.ok():
+            synced = False
+            message = f"公众号同步未执行: {credential.message or '请先配置公众号发布账号'}"
+            logger.warning("任务(%s)[%s] 自动创作完成，但%s", task.id, mp_name, message)
+        else:
+            log_event(logger, E.AI_PUBLISH_START, task_id=str(task.id or ""), mp=mp_name, draft_id=str(local_draft.get("id") or "")[:8])
+            synced, message, raw = publish_batch_to_wechat_draft(
+                [
+                    {
+                        "title": str(article.title or "AI 创作草稿").strip(),
+                        "content": draft_text,
+                        "digest": "",
+                        "author": "",
+                        "cover_url": cover_url,
+                    }
+                ],
+                owner_id=owner_id,
+                session=session,
+                wechat_app_id=wechat_app_id,
+                wechat_app_secret=wechat_app_secret,
+            )
 
         mark_local_draft_delivery(
             owner_id=owner_id,
@@ -393,6 +417,7 @@ def _run_auto_compose_sync(task: MessageTask, mps: list[Feed]) -> str:
             extra={
                 "media_id": str((raw or {}).get("media_id") or ""),
                 "errmsg": str((raw or {}).get("errmsg") or (raw or {}).get("msg") or ""),
+                **credential.meta(),
             },
         )
 
@@ -449,9 +474,7 @@ def _run_auto_compose_sync(task: MessageTask, mps: list[Feed]) -> str:
             media_id = str((raw or {}).get("media_id") or "")
             if wechat_mode == "draft_and_publish" and media_id and wechat_app_id and wechat_app_secret:
                 try:
-                    from core.wechat_draft_service import WechatDraftService
-                    svc = WechatDraftService(wechat_app_id, wechat_app_secret)
-                    publish_id = svc.freepublish_submit(media_id)
+                    publish_id = _submit_wechat_freepublish(wechat_app_id, wechat_app_secret, owner_id, media_id)
                     log_event(logger, E.AI_PUBLISH_COMPLETE, task_id=str(task.id or ""), mp=mp_name,
                               action="freepublish", publish_id=publish_id[:24] if publish_id else "")
                     try:
@@ -1288,9 +1311,11 @@ def start_all_task():
     from jobs.fetch_no_article import start_sync_content
     from jobs.ai_publish import start_publish_queue_worker
     from jobs.billing import start_subscription_sweep_worker
+    from jobs.hot_topic import start_hot_topic_collector
     start_sync_content()
     start_publish_queue_worker()
     start_subscription_sweep_worker()
+    start_hot_topic_collector()
     start_job()
 
 

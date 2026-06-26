@@ -82,6 +82,9 @@ class PlaywrightController:
     def _auto_install_enabled(self) -> bool:
         return str(os.getenv("INSTALL", "True")).lower() in ("1", "true", "yes", "on")
 
+    def _proxy_pool_enabled(self) -> bool:
+        return str(os.getenv("ENABLE_PROXY_POOL", "False")).lower() in ("1", "true", "yes", "on")
+
     def _install_browser(self, browser_name: str) -> bool:
         try:
             print(f"检测到浏览器 {browser_name} 未安装，尝试自动安装...")
@@ -131,15 +134,17 @@ class PlaywrightController:
             if self.system != "windows":
                 headless = True
             
-            # 优先使用传入的代理，如果没有，则从代理池获取
+            # 优先使用显式代理。微信公众平台授权默认直连，避免免费代理导致隧道失败。
             proxy_server = self._get_valid_proxy(proxy)
-            if not proxy_server:
+            if not proxy_server and self._proxy_pool_enabled():
                 from core.proxy_pool import proxy_pool
                 if not proxy_pool.running:
                     proxy_pool.start()
                 proxy_server = proxy_pool.get_proxy()
                 if proxy_server:
                     print(f"从代理池获取随机代理: {proxy_server}")
+            elif not proxy_server:
+                print("未配置代理，浏览器将直连访问")
             
             if self.driver is None:
                 if sys.platform == "win32" :

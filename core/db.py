@@ -53,6 +53,9 @@ class Db:
             self.session_factory=self.get_session_factory()
             self._ensure_user_profile_columns()
             self._ensure_message_task_columns()
+            self._ensure_wechat_publish_account_table()
+            self._ensure_high_quality_generation_tables()
+            self._ensure_hot_topic_table()
             self._ensure_message_task_log_table()
         except Exception as e:
             print(f"Error creating database connection: {e}")
@@ -101,6 +104,15 @@ class Db:
                 "auto_compose_instruction": "TEXT",
                 "auto_compose_last_article_id": "VARCHAR(255) DEFAULT ''",
                 "auto_compose_last_sync_at": "DATETIME",
+                "auto_compose_topk": "INTEGER DEFAULT 1",
+                "auto_compose_published_ids": "TEXT DEFAULT '[]'",
+                "auto_compose_wechat_mode": "VARCHAR(32) DEFAULT 'draft_only'",
+                "auto_compose_wechat_account_id": "VARCHAR(255) DEFAULT ''",
+                "csdn_publish_enabled": "INTEGER DEFAULT 0",
+                "csdn_publish_topk": "INTEGER DEFAULT 3",
+                "csdn_published_ids": "TEXT DEFAULT '[]'",
+                "task_type": "VARCHAR(20) DEFAULT 'crawl'",
+                "publish_platforms": "TEXT DEFAULT '[]'",
             }
             for name, ddl in needed.items():
                 if name in existing:
@@ -116,6 +128,61 @@ class Db:
                     raise
         except Exception as e:
             print_warning(f"[{self.tag}] ensure message_tasks schema failed: {e}")
+
+    def _ensure_wechat_publish_account_table(self) -> None:
+        """Best-effort create WeChat publish account table."""
+        if not self.engine:
+            return
+        try:
+            from core.models.wechat_publish_account import WechatPublishAccount
+
+            WechatPublishAccount.__table__.create(bind=self.engine, checkfirst=True)
+        except Exception as e:
+            print_warning(f"[{self.tag}] ensure wechat_publish_accounts table failed: {e}")
+
+    def _ensure_high_quality_generation_tables(self) -> None:
+        """Best-effort create high-quality article generation tables."""
+        if not self.engine:
+            return
+        try:
+            from core.models.content_category import ContentCategory
+            from core.models.article_generation_task import ArticleGenerationTask
+
+            ContentCategory.__table__.create(bind=self.engine, checkfirst=True)
+            ArticleGenerationTask.__table__.create(bind=self.engine, checkfirst=True)
+            inspector = inspect(self.engine)
+            if inspector.has_table("content_category"):
+                existing = {str(col.get("name") or "").strip() for col in inspector.get_columns("content_category")}
+                needed = {
+                    "target_audience": "TEXT",
+                    "article_style": "VARCHAR(100) DEFAULT ''",
+                    "banned_topics": "TEXT",
+                    "extra_prompt_rules": "TEXT",
+                }
+                for name, ddl in needed.items():
+                    if name in existing:
+                        continue
+                    try:
+                        with self.engine.begin() as conn:
+                            conn.execute(text(f"ALTER TABLE content_category ADD COLUMN {name} {ddl}"))
+                    except Exception as e:
+                        msg = str(e).lower()
+                        if "duplicate column" in msg or "already exists" in msg:
+                            continue
+                        raise
+        except Exception as e:
+            print_warning(f"[{self.tag}] ensure high quality generation tables failed: {e}")
+
+    def _ensure_hot_topic_table(self) -> None:
+        """Best-effort create hot topic table."""
+        if not self.engine:
+            return
+        try:
+            from core.models.hot_topic import HotTopic
+
+            HotTopic.__table__.create(bind=self.engine, checkfirst=True)
+        except Exception as e:
+            print_warning(f"[{self.tag}] ensure hot_topic table failed: {e}")
 
     def _ensure_message_task_log_table(self) -> None:
         """Best-effort create message task logs table."""

@@ -21,6 +21,8 @@ from core.events import log_event, E
 from core.models.ai_profile import AIProfile
 from core.models.ai_publish_task import AIPublishTask
 from core.models.ai_compose_result import AIComposeResult
+from core.models.content_category import ContentCategory
+from core.models.article_generation_task import ArticleGenerationTask
 
 logger = get_logger(__name__)
 
@@ -352,19 +354,37 @@ def profile_to_dict(profile: AIProfile, include_secret: bool = False) -> dict:
 
 
 def _platform_provider_config(include_secret: bool = False) -> Dict[str, Any]:
+    modelscope_base_url = (
+        cfg.get("ai.modelscope.base_url", "")
+        or cfg.get("modelscope.base-url", "")
+        or os.getenv("MODELSCOPE_BASE_URL", "")
+    )
+    modelscope_model_name = (
+        cfg.get("ai.modelscope.default_model", "")
+        or cfg.get("modelscope.default-model", "")
+        or os.getenv("MODELSCOPE_DEFAULT_MODEL", "")
+    )
+    modelscope_api_key = (
+        cfg.get("ai.modelscope.api_token", "")
+        or cfg.get("modelscope.api-token", "")
+        or os.getenv("MODELSCOPE_API_TOKEN", "")
+    )
     base_url = str(
         cfg.get("ai.provider.base_url", "")
         or os.getenv("AI_PROVIDER_BASE_URL", "")
+        or modelscope_base_url
         or DEFAULT_BASE_URL
     ).strip() or DEFAULT_BASE_URL
     model_name = str(
         cfg.get("ai.provider.model_name", "")
         or os.getenv("AI_PROVIDER_MODEL_NAME", "")
+        or modelscope_model_name
         or DEFAULT_MODEL
     ).strip() or DEFAULT_MODEL
     api_key = str(
         cfg.get("ai.provider.api_key", "")
         or os.getenv("AI_PROVIDER_API_KEY", "")
+        or modelscope_api_key
         or os.getenv("KIMI_API_KEY", "")
         or ""
     ).strip()
@@ -377,12 +397,51 @@ def _platform_provider_config(include_secret: bool = False) -> Dict[str, Any]:
     except Exception:
         temperature = 70
     temperature = max(0, min(100, temperature))
+    try:
+        timeout_seconds = int(
+            cfg.get("ai.provider.timeout_seconds", None)
+            or cfg.get("ai.modelscope.timeout_seconds", None)
+            or cfg.get("modelscope.timeout-seconds", None)
+            or os.getenv("AI_PROVIDER_TIMEOUT_SECONDS", "")
+            or os.getenv("MODELSCOPE_TIMEOUT_SECONDS", "")
+            or 180
+        )
+    except Exception:
+        timeout_seconds = 180
+    timeout_seconds = max(1, timeout_seconds)
+    try:
+        max_retry = int(
+            cfg.get("ai.provider.max_retry", None)
+            or cfg.get("ai.modelscope.max_retry", None)
+            or cfg.get("modelscope.max-retry", None)
+            or os.getenv("AI_PROVIDER_MAX_RETRY", "")
+            or os.getenv("MODELSCOPE_MAX_RETRY", "")
+            or 0
+        )
+    except Exception:
+        max_retry = 0
+    max_retry = max(0, min(5, max_retry))
+    try:
+        max_tokens = int(
+            cfg.get("ai.provider.max_tokens", None)
+            or cfg.get("ai.modelscope.max_tokens", None)
+            or cfg.get("modelscope.max-tokens", None)
+            or os.getenv("AI_PROVIDER_MAX_TOKENS", "")
+            or os.getenv("MODELSCOPE_MAX_TOKENS", "")
+            or 4096
+        )
+    except Exception:
+        max_tokens = 4096
+    max_tokens = max(0, min(32768, max_tokens))
     return {
         "provider_name": "openai-compatible",
         "base_url": base_url,
         "model_name": model_name,
         "api_key": api_key if include_secret else _mask_key(api_key),
         "temperature": temperature,
+        "timeout_seconds": timeout_seconds,
+        "max_retry": max_retry,
+        "max_tokens": max_tokens,
         "platform_managed": True,
     }
 
@@ -410,6 +469,9 @@ def _resolve_runtime_provider(profile: Optional[AIProfile]) -> Dict[str, Any]:
             "model_name": platform_cfg["model_name"],
             "api_key": platform_cfg["api_key"],
             "temperature": platform_cfg["temperature"],
+            "timeout_seconds": platform_cfg["timeout_seconds"],
+            "max_retry": platform_cfg["max_retry"],
+            "max_tokens": platform_cfg["max_tokens"],
         }
 
     return {
@@ -417,6 +479,9 @@ def _resolve_runtime_provider(profile: Optional[AIProfile]) -> Dict[str, Any]:
         "model_name": platform_cfg["model_name"] or profile_model or DEFAULT_MODEL,
         "api_key": platform_cfg["api_key"] or profile_key,
         "temperature": platform_cfg["temperature"] if platform_cfg["temperature"] is not None else profile_temp,
+        "timeout_seconds": platform_cfg["timeout_seconds"],
+        "max_retry": platform_cfg["max_retry"],
+        "max_tokens": platform_cfg["max_tokens"],
     }
 
 
@@ -1022,6 +1087,20 @@ def call_openai_compatible(profile: AIProfile, system_prompt: str, user_prompt: 
     except Exception:
         temperature = 70
     temperature = max(0, min(100, temperature))
+    try:
+        timeout_seconds = int(runtime.get("timeout_seconds") or 180)
+    except Exception:
+        timeout_seconds = 180
+    timeout_seconds = max(1, timeout_seconds)
+    try:
+        max_retry = int(runtime.get("max_retry") or 0)
+    except Exception:
+        max_retry = 0
+    max_retry = max(0, min(5, max_retry))
+    try:
+        max_tokens = int(runtime.get("max_tokens") or 0)
+    except Exception:
+        max_tokens = 0
 
     if base_url.lower().startswith("mock://") or api_key.lower() in ["mock", "mock-key", "test-mock"]:
         title = "未命名主题"
@@ -1059,17 +1138,40 @@ def call_openai_compatible(profile: AIProfile, system_prompt: str, user_prompt: 
             {"role": "user", "content": user_prompt},
         ],
     }
+    if max_tokens > 0:
+        payload["max_tokens"] = max_tokens
     try:
         # 显式序列化 JSON，确保中文不被转义
         payload_json = json.dumps(payload, ensure_ascii=False)
-        resp = requests.post(endpoint, data=payload_json.encode('utf-8'), headers={**headers, 'Content-Type': 'application/json; charset=utf-8'}, timeout=180)
+        resp = None
+        last_exc = None
+        for attempt in range(max_retry + 1):
+            try:
+                resp = requests.post(
+                    endpoint,
+                    data=payload_json.encode('utf-8'),
+                    headers={**headers, 'Content-Type': 'application/json; charset=utf-8'},
+                    timeout=timeout_seconds,
+                )
+                break
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt >= max_retry:
+                    raise
+        if resp is None:
+            raise last_exc or RuntimeError("模型请求未返回响应")
         if resp.status_code >= 400:
             err_text = resp.text[:500]
             # 部分模型（如 o1/o3）只允许 temperature=1，自动回退重试
             if "only 1 is allowed" in err_text and "temperature" in err_text:
                 payload["temperature"] = 1.0
                 payload_json = json.dumps(payload, ensure_ascii=False)
-                resp = requests.post(endpoint, data=payload_json.encode('utf-8'), headers={**headers, 'Content-Type': 'application/json; charset=utf-8'}, timeout=180)
+                resp = requests.post(
+                    endpoint,
+                    data=payload_json.encode('utf-8'),
+                    headers={**headers, 'Content-Type': 'application/json; charset=utf-8'},
+                    timeout=timeout_seconds,
+                )
                 if resp.status_code >= 400:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
@@ -1687,6 +1789,899 @@ def upsert_compose_result(
     row.result_json = json.dumps(result_payload or {}, ensure_ascii=False)
     row.updated_at = now
     return serialize_compose_result_row(row)
+
+
+GENERATION_STATUS_PROCESSING = "processing"
+GENERATION_STATUS_SUCCESS = "success"
+GENERATION_STATUS_NEEDS_REFINE = "needs_refine"
+GENERATION_STATUS_FAILED = "failed"
+
+
+def _json_dumps(data: Any) -> str:
+    return json.dumps(data or {}, ensure_ascii=False)
+
+
+def _parse_json_object_from_text(text: str) -> Dict[str, Any]:
+    raw = str(text or "").strip()
+    if not raw:
+        return {}
+    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"\s*```$", "", raw).strip()
+    candidates = [raw]
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(raw[start : end + 1])
+    for item in candidates:
+        try:
+            parsed = json.loads(item)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            continue
+    return {}
+
+
+def _clean_markdown_title(markdown_content: str, fallback: str = "AI 高质量创作") -> str:
+    text = str(markdown_content or "")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            title = re.sub(r"^#+\s*", "", stripped).strip()
+            if title:
+                return title[:200]
+    return (fallback or "AI 高质量创作").strip()[:200]
+
+
+def _append_generation_step(
+    session,
+    task: ArticleGenerationTask,
+    step: str,
+    status_text: str,
+    message: str = "",
+    payload: Optional[Dict[str, Any]] = None,
+) -> None:
+    records: List[Dict[str, Any]] = []
+    try:
+        parsed = json.loads(str(task.step_records_json or "[]"))
+        if isinstance(parsed, list):
+            records = parsed
+    except Exception:
+        records = []
+    records.append(
+        {
+            "step": str(step or "").strip(),
+            "status": str(status_text or "").strip(),
+            "message": str(message or "").strip(),
+            "payload": payload or {},
+            "created_at": datetime.now().isoformat(),
+        }
+    )
+    task.current_step = str(step or "").strip()
+    task.step_records_json = json.dumps(records, ensure_ascii=False)
+    task.updated_at = datetime.now()
+    try:
+        session.commit()
+    except Exception:
+        if hasattr(session, "rollback"):
+            session.rollback()
+        raise
+
+
+def _parse_generation_steps(task: ArticleGenerationTask) -> List[Dict[str, Any]]:
+    try:
+        data = json.loads(str(task.step_records_json or "[]"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def serialize_article_generation_task(task: ArticleGenerationTask) -> Dict[str, Any]:
+    if not task:
+        return {}
+    result_payload: Dict[str, Any] = {}
+    request_payload: Dict[str, Any] = {}
+    try:
+        result_payload = json.loads(str(task.result_json or "{}"))
+        if not isinstance(result_payload, dict):
+            result_payload = {}
+    except Exception:
+        result_payload = {}
+    try:
+        request_payload = json.loads(str(task.request_payload or "{}"))
+        if not isinstance(request_payload, dict):
+            request_payload = {}
+    except Exception:
+        request_payload = {}
+    topic_candidates = result_payload.get("topic_candidates") if isinstance(result_payload, dict) else []
+    outline = result_payload.get("outline") if isinstance(result_payload, dict) else {}
+    quality = result_payload.get("quality") if isinstance(result_payload, dict) else {}
+    if not isinstance(topic_candidates, list):
+        topic_candidates = []
+    suggestions = task.optimization_suggestions or ""
+    suggestion_items = [x.strip() for x in re.split(r"[；\n]+", suggestions) if x.strip()]
+    if isinstance(quality, dict) and isinstance(quality.get("suggestions"), list):
+        suggestion_items = [str(x).strip() for x in quality.get("suggestions") if str(x).strip()]
+    quality_score = int(task.quality_score or 0)
+    return {
+        "id": task.id,
+        "owner_id": task.owner_id,
+        "article_id": task.article_id,
+        "category_id": task.category_id or "",
+        "topic": task.topic or "",
+        "title": task.title or "",
+        "status": task.status or "",
+        "current_step": task.current_step or "",
+        "quality_score": quality_score,
+        "quality_report": quality,
+        "optimization_suggestions": suggestion_items,
+        "publish_allowed": quality_score >= int((quality or {}).get("min_score") or 80),
+        "topic_candidates": topic_candidates,
+        "title_candidates": topic_candidates,
+        "candidates": topic_candidates,
+        "outline": outline,
+        "steps": _parse_generation_steps(task),
+        "request_payload": request_payload,
+        "markdown_content": task.markdown_content or "",
+        "html_content": task.html_content or "",
+        "local_draft_id": task.local_draft_id or "",
+        "publish_task_id": task.publish_task_id or "",
+        "wechat_sync_status": task.wechat_sync_status or "",
+        "wechat_sync_message": task.wechat_sync_message or "",
+        "result": result_payload,
+        "created_at": task.created_at.isoformat() if task.created_at else None,
+        "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+        "started_at": task.started_at.isoformat() if task.started_at else None,
+        "finished_at": task.finished_at.isoformat() if task.finished_at else None,
+    }
+
+
+DEFAULT_CONTENT_CATEGORIES = [
+    {
+        "id": "business_growth",
+        "name": "商业增长",
+        "description": "增长策略、经营复盘、商业观察类内容",
+        "target_audience": "创业者、经营管理者、内容运营负责人",
+        "article_style": "专业深度",
+        "banned_topics": "空泛鸡汤；无法落地的增长神话；无依据收益承诺",
+        "extra_prompt_rules": "必须给出可执行方法、边界条件和复盘指标。",
+        "sort_order": 10,
+    },
+    {
+        "id": "technology_ai",
+        "name": "科技 AI",
+        "description": "AI 工具、技术趋势、数字化实践类内容",
+        "target_audience": "技术负责人、产品经理、知识工作者",
+        "article_style": "技术洞察",
+        "banned_topics": "夸大 AI 能力；无来源技术预言；纯工具清单堆砌",
+        "extra_prompt_rules": "必须解释技术变化对真实业务流程的影响，并标注适用边界。",
+        "sort_order": 20,
+    },
+    {
+        "id": "industry_analysis",
+        "name": "行业分析",
+        "description": "产业趋势、竞品观察、市场洞察类内容",
+        "target_audience": "行业从业者、投资研究人员、业务负责人",
+        "article_style": "分析报告",
+        "banned_topics": "没有事实支撑的趋势判断；标题党式唱衰或吹捧",
+        "extra_prompt_rules": "必须包含现象、成因、影响对象和未来观察指标。",
+        "sort_order": 30,
+    },
+    {
+        "id": "brand_story",
+        "name": "品牌故事",
+        "description": "品牌表达、创始人故事、案例包装类内容",
+        "target_audience": "潜在客户、品牌关注者、渠道伙伴",
+        "article_style": "故事叙事",
+        "banned_topics": "硬广堆砌；虚假背书；过度煽情",
+        "extra_prompt_rules": "必须通过真实场景和人物选择呈现品牌价值，避免口号式表达。",
+        "sort_order": 40,
+    },
+]
+
+
+def _category_record_to_dict(category: ContentCategory) -> Dict[str, Any]:
+    return {
+        "id": category.id,
+        "key": category.id,
+        "name": category.name or "",
+        "label": category.name or "",
+        "description": category.description or "",
+        "target_audience": getattr(category, "target_audience", "") or "",
+        "article_style": getattr(category, "article_style", "") or "",
+        "banned_topics": getattr(category, "banned_topics", "") or "",
+        "extra_prompt_rules": getattr(category, "extra_prompt_rules", "") or "",
+        "sort_order": int(category.sort_order or 0),
+        "enabled": int(category.is_enabled or 0) == 1,
+        "is_enabled": int(category.is_enabled or 0),
+    }
+
+
+def ensure_default_content_categories(session, owner_id: str) -> None:
+    owner = str(owner_id or "").strip()
+    if not owner:
+        return
+    existing_count = session.query(ContentCategory).filter(ContentCategory.owner_id == owner).count()
+    if existing_count > 0:
+        return
+    now = datetime.now()
+    for item in DEFAULT_CONTENT_CATEGORIES:
+        category_id = f"{owner}:{item['id']}"
+        session.add(
+            ContentCategory(
+                id=category_id[:255],
+                owner_id=owner,
+                name=str(item["name"]),
+                description=str(item["description"]),
+                target_audience=str(item["target_audience"]),
+                article_style=str(item["article_style"]),
+                banned_topics=str(item["banned_topics"]),
+                extra_prompt_rules=str(item["extra_prompt_rules"]),
+                sort_order=int(item["sort_order"]),
+                is_enabled=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    session.commit()
+
+
+def list_content_categories(session, owner_id: str) -> List[Dict[str, Any]]:
+    ensure_default_content_categories(session, owner_id)
+    rows = session.query(ContentCategory).filter(
+        ContentCategory.owner_id == str(owner_id or "").strip(),
+        ContentCategory.is_enabled == 1,
+    ).order_by(ContentCategory.sort_order.asc(), ContentCategory.created_at.asc()).all()
+    return [_category_record_to_dict(row) for row in rows]
+
+
+def _category_prompt_context(category: Optional[ContentCategory], audience: str = "", style: str = "") -> Dict[str, str]:
+    if not category:
+        return {
+            "target_audience": str(audience or "").strip(),
+            "article_style": str(style or "").strip(),
+            "banned_topics": "",
+            "extra_prompt_rules": "",
+        }
+    return {
+        "target_audience": str(audience or getattr(category, "target_audience", "") or "").strip(),
+        "article_style": str(style or getattr(category, "article_style", "") or "").strip(),
+        "banned_topics": str(getattr(category, "banned_topics", "") or "").strip(),
+        "extra_prompt_rules": str(getattr(category, "extra_prompt_rules", "") or "").strip(),
+    }
+
+
+def _resolve_content_category(
+    session,
+    owner_id: str,
+    category_id: str = "",
+    category_name: str = "",
+) -> Optional[ContentCategory]:
+    owner = str(owner_id or "").strip()
+    cid = str(category_id or "").strip()
+    name = str(category_name or "").strip()
+    if cid:
+        category = session.query(ContentCategory).filter(
+            ContentCategory.id == cid,
+            ContentCategory.owner_id == owner,
+        ).first()
+        if category:
+            return category
+    if not name and cid:
+        name = cid
+    if not name:
+        return None
+    category = session.query(ContentCategory).filter(
+        ContentCategory.owner_id == owner,
+        ContentCategory.name == name,
+    ).first()
+    if category:
+        return category
+    now = datetime.now()
+    category = ContentCategory(
+        id=str(uuid.uuid4()),
+        owner_id=owner,
+        name=name[:100],
+        description="",
+        target_audience="",
+        article_style="",
+        banned_topics="",
+        extra_prompt_rules="",
+        sort_order=0,
+        is_enabled=1,
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(category)
+    return category
+
+
+def generate_topic_candidates(
+    profile: AIProfile,
+    source_title: str,
+    source_content: str,
+    category_name: str = "",
+    count: int = 5,
+    category_rules: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    limit = max(1, min(int(count or 5), 10))
+    system_prompt = "你是微信公众号选题策划，请输出适合深度原创的选题候选。"
+    user_prompt = (
+        "请基于素材生成选题，必须返回 JSON："
+        "{\"topics\":[{\"title\":\"\",\"angle\":\"\",\"value\":\"\",\"keywords\":[\"\"]}]}\n"
+        f"分类：{category_name or '未分类'}\n"
+        f"目标读者：{(category_rules or {}).get('target_audience', '')}\n"
+        f"禁用主题：{(category_rules or {}).get('banned_topics', '')}\n"
+        f"额外规则：{(category_rules or {}).get('extra_prompt_rules', '')}\n"
+        f"素材标题：{source_title}\n"
+        f"素材正文：{str(source_content or '')[:5000]}\n"
+        f"候选数量：{limit}"
+    )
+    raw = call_openai_compatible(profile, system_prompt, user_prompt)
+    parsed = _parse_json_object_from_text(raw)
+    topics = parsed.get("topics") if isinstance(parsed, dict) else []
+    result: List[Dict[str, Any]] = []
+    if isinstance(topics, list):
+        for item in topics:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or item.get("topic") or "").strip()
+            if not title:
+                continue
+            result.append(
+                {
+                    "title": title[:200],
+                    "angle": str(item.get("angle") or "").strip()[:500],
+                    "value": str(item.get("value") or "").strip()[:500],
+                    "keywords": item.get("keywords") if isinstance(item.get("keywords"), list) else [],
+                }
+            )
+            if len(result) >= limit:
+                break
+    if result:
+        return result
+    fallback_title = _clean_markdown_title(raw, source_title or "高质量内容选题")
+    return [
+        {
+            "title": fallback_title,
+            "angle": "围绕素材提炼一个更适合公众号深度阅读的切入角度",
+            "value": "帮助读者获得可复用的方法和判断框架",
+            "keywords": recommend_tags_from_title(fallback_title, limit=5),
+        }
+    ]
+
+
+def generate_article_outline(
+    profile: AIProfile,
+    topic: str,
+    source_title: str = "",
+    source_content: str = "",
+    category_name: str = "",
+    audience: str = "",
+    style: str = "专业深度",
+    category_rules: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    system_prompt = "你是中文长文主编，请把选题拆成可直接写作的公众号文章提纲。"
+    user_prompt = (
+        "请返回 JSON：{\"title\":\"\",\"hook\":\"\",\"sections\":[{\"heading\":\"\",\"points\":[\"\"]}],\"takeaway\":\"\"}\n"
+        f"选题：{topic}\n分类：{category_name}\n"
+        f"受众：{audience or (category_rules or {}).get('target_audience') or '知识工作者'}\n"
+        f"风格：{style or (category_rules or {}).get('article_style') or '专业深度'}\n"
+        f"禁用主题：{(category_rules or {}).get('banned_topics', '')}\n"
+        f"额外规则：{(category_rules or {}).get('extra_prompt_rules', '')}\n"
+        f"素材标题：{source_title}\n素材正文：{str(source_content or '')[:6000]}"
+    )
+    raw = call_openai_compatible(profile, system_prompt, user_prompt)
+    parsed = _parse_json_object_from_text(raw)
+    if parsed:
+        parsed.setdefault("title", topic)
+        parsed.setdefault("sections", [])
+        return parsed
+    return {
+        "title": _clean_markdown_title(raw, topic),
+        "hook": "用一个具体场景切入问题。",
+        "sections": [
+            {"heading": "问题为什么变得重要", "points": ["结合素材说明真实变化和痛点"]},
+            {"heading": "可以复用的方法", "points": ["给出判断框架、行动步骤和边界"]},
+        ],
+        "takeaway": "给读者一个可带走的行动建议。",
+        "raw": raw,
+    }
+
+
+def _strip_markdown_fence(text: str) -> str:
+    raw = str(text or "").strip()
+    raw = re.sub(r"^```(?:markdown|md|json)?\s*", "", raw, flags=re.IGNORECASE).strip()
+    raw = re.sub(r"\s*```$", "", raw).strip()
+    return raw
+
+
+def _outline_to_markdown(outline: Optional[Dict[str, Any]], fallback_title: str = "", source_content: str = "") -> str:
+    data = outline if isinstance(outline, dict) else {}
+    title = str(data.get("title") or fallback_title or "高质量公众号文章").strip()
+    hook = str(data.get("hook") or "").strip()
+    takeaway = str(data.get("takeaway") or "").strip()
+    lines: List[str] = [f"# {title}", ""]
+    if hook:
+        lines.extend([hook, ""])
+    elif source_content:
+        intro = re.sub(r"\s+", " ", str(source_content or "")).strip()[:180]
+        if intro:
+            lines.extend([f"这篇文章从一个具体问题切入：{intro}", ""])
+    sections = data.get("sections") if isinstance(data.get("sections"), list) else []
+    if not sections:
+        sections = [
+            {"heading": "问题为什么值得重视", "points": ["结合素材拆解现象、影响对象和关键原因"]},
+            {"heading": "可以如何落地", "points": ["给出方法、步骤、边界条件和复盘指标"]},
+        ]
+    for index, section in enumerate(sections, start=1):
+        if isinstance(section, dict):
+            heading = str(section.get("heading") or section.get("title") or f"第 {index} 部分").strip()
+            points = section.get("points") if isinstance(section.get("points"), list) else []
+        else:
+            heading = str(section or f"第 {index} 部分").strip()
+            points = []
+        lines.extend([f"## {heading}", ""])
+        if points:
+            for point in points:
+                point_text = str(point or "").strip()
+                if not point_text:
+                    continue
+                lines.append(f"- {point_text}")
+            lines.append("")
+        else:
+            lines.extend(["围绕这一部分补充具体事实、业务场景和可执行建议。", ""])
+    if takeaway:
+        lines.extend(["## 最后留给读者的行动建议", "", takeaway, ""])
+    return "\n".join(lines).strip()
+
+
+def _normalize_generated_markdown(
+    raw_text: str,
+    outline: Optional[Dict[str, Any]] = None,
+    fallback_title: str = "",
+    source_content: str = "",
+    fallback_markdown: str = "",
+) -> str:
+    text = _strip_markdown_fence(raw_text)
+    parsed = _parse_json_object_from_text(text)
+    if parsed:
+        for key in ["markdown_content", "markdown", "article", "content", "body", "text"]:
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                text = _strip_markdown_fence(value)
+                break
+        else:
+            if parsed.get("sections") or parsed.get("title"):
+                text = _outline_to_markdown(parsed, fallback_title=fallback_title, source_content=source_content)
+    if not text and fallback_markdown:
+        text = str(fallback_markdown or "").strip()
+    if not text and outline:
+        text = _outline_to_markdown(outline, fallback_title=fallback_title, source_content=source_content)
+    if text and not re.search(r"^#\s+", text, flags=re.MULTILINE):
+        title = ""
+        if isinstance(outline, dict):
+            title = str(outline.get("title") or "").strip()
+        title = title or fallback_title or "高质量公众号文章"
+        if not text.lstrip().startswith("{"):
+            text = f"# {title}\n\n{text.strip()}"
+        elif fallback_markdown:
+            text = fallback_markdown
+        elif outline:
+            text = _outline_to_markdown(outline, fallback_title=title, source_content=source_content)
+    return str(text or "").strip()
+
+
+def generate_article_draft(
+    profile: AIProfile,
+    outline: Dict[str, Any],
+    source_title: str = "",
+    source_content: str = "",
+    platform: str = "wechat",
+    style: str = "专业深度",
+    length: str = "medium",
+    audience: str = "",
+    instruction: str = "",
+    category_rules: Optional[Dict[str, str]] = None,
+) -> str:
+    outline_text = json.dumps(outline or {}, ensure_ascii=False)
+    system_prompt = "你是微信公众号深度原创作者，负责写出可发布的 Markdown 终稿。"
+    user_prompt = (
+        f"平台：{platform}\n风格：{style}\n篇幅：{_length_instruction(length)}\n"
+        f"受众：{audience or (category_rules or {}).get('target_audience') or '知识工作者'}\n"
+        f"禁用主题：{(category_rules or {}).get('banned_topics', '')}\n"
+        f"额外规则：{(category_rules or {}).get('extra_prompt_rules', '')}\n"
+        + (f"额外要求：{instruction}\n" if str(instruction or "").strip() else "")
+        + f"素材标题：{source_title}\n素材正文：{str(source_content or '')[:8000]}\n"
+        + f"提纲：{outline_text}\n\n"
+        + "请直接输出 Markdown，一级标题开头，正文有观点、有细节、有行动建议；不要输出解释。"
+    )
+    raw = call_openai_compatible(profile, system_prompt, user_prompt).strip()
+    return _normalize_generated_markdown(
+        raw,
+        outline=outline,
+        fallback_title=str((outline or {}).get("title") or source_title or ""),
+        source_content=source_content,
+    )
+
+
+def refine_article_draft(
+    profile: AIProfile,
+    draft: str,
+    outline: Optional[Dict[str, Any]] = None,
+    quality: Optional[Dict[str, Any]] = None,
+    instruction: str = "",
+) -> str:
+    suggestions = ""
+    if isinstance(quality, dict):
+        raw = quality.get("suggestions") or []
+        suggestions = "；".join([str(x) for x in raw]) if isinstance(raw, list) else str(raw or "")
+    system_prompt = "你是公众号终审编辑，负责把草稿改到更自然、更具体、更适合发布。"
+    user_prompt = (
+        f"提纲：{json.dumps(outline or {}, ensure_ascii=False)[:4000]}\n"
+        f"优化建议：{suggestions}\n"
+        + (f"额外要求：{instruction}\n" if str(instruction or "").strip() else "")
+        + "请直接输出优化后的 Markdown 终稿，不解释。\n\n"
+        + str(draft or "")
+    )
+    try:
+        raw_refined = call_openai_compatible(profile, system_prompt, user_prompt).strip()
+        refined = _normalize_generated_markdown(
+            raw_refined,
+            outline=outline,
+            fallback_title=str((outline or {}).get("title") or ""),
+            fallback_markdown=draft,
+        )
+        return refined if len(refined) >= max(80, int(len(str(draft or "")) * 0.55)) else str(draft or "")
+    except Exception:
+        return str(draft or "")
+
+
+def score_article_quality(markdown_content: str, min_score: int = 80) -> Dict[str, Any]:
+    text = str(markdown_content or "").strip()
+    plain = re.sub(r"[#>*_`\-\[\]()!]", " ", text)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    score = 0
+    suggestions: List[str] = []
+
+    length = len(plain)
+    if length >= 1200:
+        score += 35
+    elif length >= 800:
+        score += 28
+    elif length >= 500:
+        score += 20
+    else:
+        score += max(0, int(length / 500 * 20))
+        suggestions.append("正文信息量不足，建议扩展到至少 800 字并补充案例或数据。")
+
+    h2_count = len(re.findall(r"^##\s+", text, flags=re.MULTILINE))
+    if text.startswith("#") and 1 <= h2_count <= 4:
+        score += 20
+    elif text.startswith("#"):
+        score += 12
+        suggestions.append("建议补充 1-4 个清晰的小标题，增强阅读节奏。")
+    else:
+        suggestions.append("建议以 Markdown 一级标题开头，并建立清晰层级。")
+
+    substance_hits = sum(1 for kw in ["案例", "方法", "步骤", "数据", "原因", "边界", "建议", "复盘", "行动"] if kw in text)
+    score += min(25, substance_hits * 4)
+    if substance_hits < 4:
+        suggestions.append("建议补充具体方法、案例、边界条件或行动清单。")
+
+    paragraph_count = len([p for p in re.split(r"\n\s*\n", text) if p.strip()])
+    if paragraph_count >= 6:
+        score += 10
+    else:
+        suggestions.append("建议拆分自然段，让开头、展开和结尾更完整。")
+
+    banned = ["首先", "其次", "最后", "总之", "随着"]
+    banned_hits = [kw for kw in banned if kw in text]
+    if banned_hits:
+        score -= min(12, len(banned_hits) * 3)
+        suggestions.append("减少模板化衔接词：" + "、".join(banned_hits))
+    else:
+        score += 10
+
+    placeholder_hits = re.findall(r"\[(?:配图建议|插入图片|图片占位符)[^\]]*\]", text)
+    if placeholder_hits:
+        score -= 15
+        suggestions.append("删除配图占位符，改为正文自然表达或真实图片。")
+
+    score = max(0, min(100, int(score)))
+    if score < int(min_score or 80) and not suggestions:
+        suggestions.append("建议继续增强原创观点、事实支撑和结尾行动建议。")
+    return {
+        "score": score,
+        "passed": score >= int(min_score or 80),
+        "min_score": int(min_score or 80),
+        "suggestions": suggestions,
+    }
+
+
+def render_wechat_html(markdown_content: str) -> str:
+    html_content = _markdown_to_wechat_html(markdown_content)
+    return _normalize_wechat_img_tags(html_content)
+
+
+def run_high_quality_generation(
+    session,
+    owner_id: str,
+    article: Any,
+    category_id: str = "",
+    category_name: str = "",
+    topic: str = "",
+    instruction: str = "",
+    platform: str = "wechat",
+    style: str = "专业深度",
+    length: str = "medium",
+    audience: str = "",
+    material: str = "",
+    candidate_count: int = 5,
+    sync_to_wechat: bool = False,
+    wechat_app_id: str = "",
+    wechat_app_secret: str = "",
+    min_quality_score: int = 80,
+) -> Dict[str, Any]:
+    owner = str(owner_id or "").strip()
+    if not owner:
+        raise HTTPException(status_code=400, detail="缺少 owner_id")
+    article_id = str(getattr(article, "id", "") or "").strip()
+    source_title = str(getattr(article, "title", "") or "").strip()
+    source_content = str(getattr(article, "content", "") or getattr(article, "description", "") or "").strip()
+    extra_material = str(material or "").strip()
+    if extra_material:
+        source_content = (source_content + "\n\n补充素材：\n" + extra_material).strip()
+    if not article_id:
+        raise HTTPException(status_code=400, detail="缺少 article_id")
+
+    profile = get_or_create_profile(session, owner)
+    category = _resolve_content_category(session, owner, category_id=category_id, category_name=category_name)
+    category_rules = _category_prompt_context(category, audience=audience, style=style)
+    now = datetime.now()
+    request_payload = {
+        "category_id": str(getattr(category, "id", "") or category_id or ""),
+        "category_name": str(getattr(category, "name", "") or category_name or ""),
+        "topic": topic,
+        "instruction": instruction,
+        "platform": platform,
+        "style": style or category_rules.get("article_style") or "专业深度",
+        "length": length,
+        "audience": audience or category_rules.get("target_audience") or "",
+        "material": extra_material,
+        "candidate_count": max(1, min(int(candidate_count or 5), 10)),
+        "banned_topics": category_rules.get("banned_topics", ""),
+        "extra_prompt_rules": category_rules.get("extra_prompt_rules", ""),
+        "sync_to_wechat": bool(sync_to_wechat),
+        "min_quality_score": int(min_quality_score or 80),
+    }
+    task = ArticleGenerationTask(
+        id=str(uuid.uuid4()),
+        owner_id=owner,
+        article_id=article_id,
+        category_id=request_payload["category_id"],
+        topic=str(topic or "").strip(),
+        title="",
+        status=GENERATION_STATUS_PROCESSING,
+        current_step="start",
+        quality_score=0,
+        optimization_suggestions="",
+        step_records_json="[]",
+        request_payload=json.dumps(request_payload, ensure_ascii=False),
+        markdown_content="",
+        html_content="",
+        result_json="{}",
+        local_draft_id="",
+        publish_task_id="",
+        wechat_sync_status="not_requested" if sync_to_wechat else "skipped",
+        wechat_sync_message="",
+        created_at=now,
+        updated_at=now,
+        started_at=now,
+    )
+    session.add(task)
+    session.commit()
+
+    try:
+        _append_generation_step(session, task, "topic_candidates", "processing", "生成选题候选")
+        topics = generate_topic_candidates(
+            profile,
+            source_title=source_title,
+            source_content=source_content,
+            category_name=request_payload["category_name"],
+            count=request_payload["candidate_count"],
+            category_rules=category_rules,
+        )
+        selected_topic = str(topic or "").strip() or str((topics[0] or {}).get("title") or source_title or "AI 高质量创作")
+        task.topic = selected_topic
+        _append_generation_step(session, task, "topic_candidates", "success", "选题候选已生成", {"topics": topics})
+
+        _append_generation_step(session, task, "outline", "processing", "生成文章提纲")
+        outline = generate_article_outline(
+            profile,
+            topic=selected_topic,
+            source_title=source_title,
+            source_content=source_content,
+            category_name=request_payload["category_name"],
+            audience=request_payload["audience"],
+            style=request_payload["style"],
+            category_rules=category_rules,
+        )
+        _append_generation_step(session, task, "outline", "success", "提纲已生成", {"outline": outline})
+
+        _append_generation_step(session, task, "draft", "processing", "生成初稿")
+        draft = generate_article_draft(
+            profile,
+            outline=outline,
+            source_title=source_title,
+            source_content=source_content,
+            platform=platform,
+            style=request_payload["style"],
+            length=length,
+            audience=request_payload["audience"],
+            instruction=instruction,
+            category_rules=category_rules,
+        )
+        _append_generation_step(session, task, "draft", "success", "初稿已生成", {"length": len(draft)})
+
+        first_quality = score_article_quality(draft, min_score=min_quality_score)
+        _append_generation_step(
+            session,
+            task,
+            "quality_score",
+            "success",
+            "初稿质量评分完成",
+            {"score": first_quality.get("score"), "suggestions": first_quality.get("suggestions", [])},
+        )
+
+        _append_generation_step(session, task, "refine", "processing", "优化文章终稿")
+        refined = refine_article_draft(
+            profile,
+            draft=draft,
+            outline=outline,
+            quality=first_quality,
+            instruction=instruction,
+        )
+        final_quality = score_article_quality(refined, min_score=min_quality_score)
+        markdown_content = refined.strip() or draft.strip()
+        title = _clean_markdown_title(markdown_content, selected_topic)
+        _append_generation_step(
+            session,
+            task,
+            "refine",
+            "success",
+            "终稿已优化",
+            {"score": final_quality.get("score"), "length": len(markdown_content)},
+        )
+
+        _append_generation_step(session, task, "render_wechat_html", "processing", "渲染公众号 HTML")
+        html_content = render_wechat_html(markdown_content)
+        _append_generation_step(session, task, "render_wechat_html", "success", "HTML 已渲染", {"length": len(html_content)})
+
+        _append_generation_step(session, task, "local_draft", "processing", "保存本地草稿")
+        local_draft = save_local_draft(
+            owner_id=owner,
+            article_id=article_id,
+            title=title,
+            content=markdown_content,
+            platform=platform,
+            mode="high_quality",
+            metadata={
+                "task_id": task.id,
+                "quality": final_quality,
+                "markdown_content": markdown_content,
+                "html_content": html_content,
+                "source": "high_quality_generation",
+            },
+        )
+        task.local_draft_id = str(local_draft.get("id") or "")
+        _append_generation_step(session, task, "local_draft", "success", "本地草稿已保存", {"draft_id": task.local_draft_id})
+
+        wechat_result = {
+            "requested": bool(sync_to_wechat),
+            "synced": False,
+            "message": "未请求公众号同步" if not sync_to_wechat else "",
+            "raw": {},
+            "queued": 0,
+        }
+        if not final_quality.get("passed"):
+            task.wechat_sync_status = "skipped_low_score"
+            task.wechat_sync_message = "质量评分低于发布门槛，未进入公众号同步或发布队列"
+            wechat_result["message"] = task.wechat_sync_message
+            _append_generation_step(
+                session,
+                task,
+                "wechat_sync",
+                "skipped",
+                task.wechat_sync_message,
+                {"score": final_quality.get("score"), "min_score": final_quality.get("min_score")},
+            )
+        elif sync_to_wechat:
+            _append_generation_step(session, task, "wechat_sync", "processing", "同步到公众号草稿箱")
+            ok, message, raw = publish_batch_to_wechat_draft(
+                [
+                    {
+                        "title": title,
+                        "content": markdown_content,
+                        "digest": _strip_html(html_content)[:120],
+                        "author": "",
+                        "cover_url": extract_first_image_url_from_text(markdown_content),
+                    }
+                ],
+                owner_id=owner,
+                session=session,
+                wechat_app_id=wechat_app_id,
+                wechat_app_secret=wechat_app_secret,
+            )
+            task.wechat_sync_status = "success" if ok else "failed"
+            task.wechat_sync_message = message
+            wechat_result = {
+                "requested": True,
+                "synced": bool(ok),
+                "message": message,
+                "raw": raw,
+                "queued": 0,
+            }
+            _append_generation_step(
+                session,
+                task,
+                "wechat_sync",
+                "success" if ok else "failed",
+                message,
+                {"synced": bool(ok), "queued": 0},
+            )
+        else:
+            task.wechat_sync_status = "skipped"
+            task.wechat_sync_message = "未请求公众号同步"
+            _append_generation_step(session, task, "wechat_sync", "skipped", task.wechat_sync_message)
+
+        task.title = title
+        task.markdown_content = markdown_content
+        task.html_content = html_content
+        task.quality_score = int(final_quality.get("score") or 0)
+        task.optimization_suggestions = "；".join([str(x) for x in final_quality.get("suggestions", [])])
+        task.status = GENERATION_STATUS_SUCCESS if final_quality.get("passed") else GENERATION_STATUS_NEEDS_REFINE
+        task.finished_at = datetime.now()
+        task.updated_at = task.finished_at
+        result_payload = {
+            "topic_candidates": topics,
+            "selected_topic": selected_topic,
+            "outline": outline,
+            "quality": final_quality,
+            "local_draft": local_draft,
+            "wechat": wechat_result,
+        }
+        task.result_json = json.dumps(result_payload, ensure_ascii=False)
+        upsert_compose_result(
+            session=session,
+            owner_id=owner,
+            article_id=article_id,
+            mode="high_quality",
+            title=title,
+            source_title=source_title,
+            request_signature=build_compose_request_signature(
+                "high_quality",
+                instruction=instruction,
+                create_options=request_payload,
+            ),
+            request_payload=request_payload,
+            result_payload={
+                **result_payload,
+                "markdown_content": markdown_content,
+                "html_content": html_content,
+            },
+        )
+        session.commit()
+        return serialize_article_generation_task(task)
+    except Exception as exc:
+        task.status = GENERATION_STATUS_FAILED
+        task.optimization_suggestions = str(exc)[:1000]
+        task.finished_at = datetime.now()
+        task.updated_at = task.finished_at
+        try:
+            _append_generation_step(session, task, task.current_step or "failed", "failed", str(exc)[:500])
+        except Exception:
+            session.commit()
+        raise
 
 
 def _draft_dir() -> str:

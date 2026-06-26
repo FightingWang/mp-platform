@@ -165,12 +165,15 @@ const nodes: NavNode[] = [
   { key: 'content', label: '内容池', hint: '文章管理', path: '/workspace/content', group: 'content', icon: IconBook, prefix: true },
   { key: 'subs', label: '订阅源', hint: '公众号订阅', path: '/workspace/subscriptions', group: 'content', icon: IconApps, prefix: true },
   { key: 'studio', label: '创作中台', hint: '分析/创作/仿写', path: '/workspace/studio', group: 'content', icon: IconEdit, prefix: true },
+  { key: 'hot-topics', label: '热点选题池', hint: '热点/角度/创作', path: '/workspace/hot-topics', group: 'content', icon: IconCommand, prefix: true },
+  { key: 'high-quality-compose', label: '高质量创作', hint: '选题/大纲/终稿', path: '/workspace/high-quality-compose', group: 'content', icon: IconEdit, prefix: true },
 
   { key: 'bill-plan', label: '套餐选择', hint: '选择套餐并下单', path: '/workspace/billing', group: 'billing', icon: IconGift, query: { anchor: 'plans' }, prefix: true, hideInAllFree: true },
   { key: 'bill-orders', label: '我的订单', hint: '支付/取消/追踪', path: '/workspace/billing', group: 'billing', icon: IconGift, query: { anchor: 'orders' }, prefix: true, hideInAllFree: true },
   { key: 'bill-integration', label: '支付接入', hint: '支付系统接入', path: '/workspace/billing', group: 'billing', icon: IconGift, query: { anchor: 'integration' }, prefix: true, hideInAllFree: true },
 
   { key: 'ops-msg', label: '消息任务', hint: '任务队列', path: '/workspace/ops/messages', group: 'ops', icon: IconMessage, prefix: true },
+  { key: 'ops-wechat-accounts', label: '发布账号', hint: '公众号账号', path: '/wechat/mp', group: 'ops', icon: IconApps },
   { key: 'ops-tags', label: '标签管理', hint: '内容分类', path: '/workspace/ops/tags', group: 'ops', icon: IconTag, prefix: true },
   { key: 'ops-config', label: '系统配置', hint: '系统参数', path: '/workspace/ops/configs', group: 'ops', icon: IconSettings, adminOnly: true, prefix: true },
 

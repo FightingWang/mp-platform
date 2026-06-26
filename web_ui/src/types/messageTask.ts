@@ -11,6 +11,10 @@ export interface MessageTask {
   auto_compose_platform?: string
   auto_compose_instruction?: string
   auto_compose_topk?: number
+  auto_compose_wechat_mode?: string
+  wechat_account_id?: string
+  target_wechat_account_id?: string
+  auto_compose_wechat_account_id?: string
   auto_compose_last_article_id?: string
   auto_compose_last_sync_at?: string
   csdn_publish_enabled?: number
@@ -33,6 +37,10 @@ export interface MessageTaskCreate {
   auto_compose_platform?: string
   auto_compose_instruction?: string
   auto_compose_topk?: number
+  auto_compose_wechat_mode?: string
+  wechat_account_id?: string
+  target_wechat_account_id?: string
+  auto_compose_wechat_account_id?: string
   csdn_publish_enabled?: number
   csdn_publish_topk?: number
   task_type?: string
@@ -51,6 +59,10 @@ export interface MessageTaskUpdate {
   auto_compose_platform?: string
   auto_compose_instruction?: string
   auto_compose_topk?: number
+  auto_compose_wechat_mode?: string
+  wechat_account_id?: string
+  target_wechat_account_id?: string
+  auto_compose_wechat_account_id?: string
   csdn_publish_enabled?: number
   csdn_publish_topk?: number
   task_type?: string

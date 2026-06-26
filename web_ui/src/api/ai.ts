@@ -49,6 +49,53 @@ export interface ComposeOptions {
   rules_file: string
 }
 
+export interface HighQualityCategory {
+  id?: string
+  key?: string
+  name?: string
+  label?: string
+  title?: string
+  description?: string
+  desc?: string
+  enabled?: boolean
+}
+
+export type HighQualityCategoriesResponse =
+  | HighQualityCategory[]
+  | {
+      categories?: HighQualityCategory[]
+      items?: HighQualityCategory[]
+      data?: HighQualityCategory[]
+    }
+
+export interface HighQualityComposePayload {
+  category?: string
+  category_id?: string
+  topic?: string
+  material?: string
+  style?: string
+  length?: string
+  candidate_count?: number
+}
+
+export interface HighQualityComposeResult {
+  category?: string
+  topic?: string
+  title_candidates?: Array<string | Record<string, any>>
+  topic_candidates?: Array<string | Record<string, any>>
+  candidates?: Array<string | Record<string, any>>
+  outline?: string | string[] | Record<string, any>
+  markdown_content?: string
+  html_content?: string
+  quality_report?: string | Record<string, any> | Array<Record<string, any>>
+  quality_score?: number
+  optimization_suggestions?: string[] | string | Array<Record<string, any>>
+  publish_allowed?: boolean
+  task_id?: string
+  id?: string
+  status?: string
+}
+
 export interface AIComposePayload {
   instruction?: string
   platform?: string
@@ -148,6 +195,8 @@ export interface DraftPublishPayload {
   sync_to_wechat?: boolean
   queue_on_fail?: boolean
   max_retries?: number
+  wechat_account_id?: string
+  target_wechat_account_id?: string
   wechat_app_id?: string
   wechat_app_secret?: string
   items?: DraftPublishItem[]
@@ -231,6 +280,14 @@ export const updateAIProfile = (data: {
 
 export const getComposeOptions = () => {
   return http.get<ComposeOptions>('/wx/ai/compose/options')
+}
+
+export const getHighQualityCategories = () => {
+  return http.get<HighQualityCategoriesResponse>('/wx/ai/high-quality/categories')
+}
+
+export const runHighQualityCompose = (payload: HighQualityComposePayload) => {
+  return http.post<HighQualityComposeResult>('/wx/ai/high-quality/tasks/run', payload, composeRequestConfig())
 }
 
 export const getPlanCatalog = () => {
@@ -348,6 +405,8 @@ export interface DraftSyncPayload {
   platform?: string
   queue_on_fail?: boolean
   max_retries?: number
+  wechat_account_id?: string
+  target_wechat_account_id?: string
   wechat_app_id?: string
   wechat_app_secret?: string
 }

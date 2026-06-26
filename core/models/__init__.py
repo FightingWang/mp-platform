@@ -13,7 +13,11 @@ from .ai_daily_usage import AIDailyUsage
 from .ai_publish_task import AIPublishTask
 from .ai_compose_result import AIComposeResult
 from .ai_compose_task import AIComposeTask
+from .content_category import ContentCategory
+from .article_generation_task import ArticleGenerationTask
+from .hot_topic import HotTopic
 from .wechat_auth import WechatAuth
+from .wechat_publish_account import WechatPublishAccount
 from .billing_order import BillingOrder
 from .analytics_event import AnalyticsEvent
 from .message_task_log import MessageTaskLog

@@ -7,6 +7,16 @@ import cronExpressionPicker from '@/components/CronExpressionPicker.vue'
 import MpMultiSelect from '@/components/MpMultiSelect.vue'
 import { Message } from '@arco-design/web-vue'
 import ACodeEditor from '@/components/ACodeEditor.vue'
+import {
+  getWechatAccountAppId,
+  getWechatAccountId,
+  getWechatAccountName,
+  isWechatAccountEnabled,
+  listWechatAccounts,
+  maskWechatAppId,
+  normalizeWechatAccountList,
+  type WeChatAccount,
+} from '@/api/wechatAccounts'
 
 const route = useRoute()
 const router = useRouter()
@@ -27,6 +37,8 @@ const isCrawl = computed(() => taskType.value !== 'publish')
 // Platform checkboxes for publish task
 const platformWechat = ref(false)
 const platformCsdn = ref(false)
+const wechatAccounts = ref<WeChatAccount[]>([])
+const wechatAccountsLoading = ref(false)
 
 const formData = ref<MessageTaskCreate & { publish_platforms?: string[] }>({
   name: '',
@@ -41,6 +53,7 @@ const formData = ref<MessageTaskCreate & { publish_platforms?: string[] }>({
   auto_compose_instruction: '',
   auto_compose_topk: 1,
   auto_compose_wechat_mode: 'draft_only',
+  wechat_account_id: '',
   csdn_publish_enabled: 0,
   csdn_publish_topk: 3,
   task_type: 'crawl',
@@ -74,6 +87,40 @@ const selectedMpsDisplay = computed(() => {
   if (!Array.isArray(arr) || arr.length === 0) return '（未选择，留空对所有公众号生效）'
   return arr.map((m: any) => String(m.name || m.mp_name || m.id || '')).filter(Boolean).join('、')
 })
+
+const enabledWechatAccounts = computed(() => wechatAccounts.value.filter((account) => isWechatAccountEnabled(account)))
+const defaultWechatAccountId = computed(() => {
+  const defaultAccount = enabledWechatAccounts.value.find((account) => !!account.is_default || !!account.default)
+  return getWechatAccountId(defaultAccount || enabledWechatAccounts.value[0])
+})
+
+const wechatAccountLabel = (account: WeChatAccount) => {
+  const name = getWechatAccountName(account) || '未命名账号'
+  const appId = maskWechatAppId(getWechatAccountAppId(account))
+  return `${name}（${appId}）${account.is_default || account.default ? ' 默认' : ''}`
+}
+
+const ensureDefaultWechatAccount = () => {
+  if (formData.value.wechat_account_id) return
+  formData.value.wechat_account_id = defaultWechatAccountId.value || ''
+}
+
+const loadWechatAccounts = async () => {
+  wechatAccountsLoading.value = true
+  try {
+    const res = await listWechatAccounts({ page: 0, pageSize: 100, enabled: true })
+    wechatAccounts.value = normalizeWechatAccountList(res)
+    ensureDefaultWechatAccount()
+  } catch {
+    wechatAccounts.value = []
+  } finally {
+    wechatAccountsLoading.value = false
+  }
+}
+
+const goWechatAccounts = () => {
+  router.push('/wechat/mp')
+}
 
 const fetchTaskDetail = async (id: string) => {
   loading.value = true
@@ -115,12 +162,19 @@ const fetchTaskDetail = async (id: string) => {
       auto_compose_instruction: String(res.auto_compose_instruction || ''),
       auto_compose_topk: Number(res.auto_compose_topk || 1),
       auto_compose_wechat_mode: String(res.auto_compose_wechat_mode || 'draft_only'),
+      wechat_account_id: String(
+        (res as any).wechat_account_id ||
+        (res as any).target_wechat_account_id ||
+        (res as any).auto_compose_wechat_account_id ||
+        ''
+      ),
       csdn_publish_enabled: Number(res.csdn_publish_enabled || 0),
       csdn_publish_topk: Number(res.csdn_publish_topk || 3),
       task_type: taskType.value,
       publish_platforms: parsedPlatforms,
     }
     nextTick(() => {
+      ensureDefaultWechatAccount()
       cronPickerRef.value?.parseExpression(formData.value.cron_exp)
       mpSelectorRef.value?.parseSelected(formData.value.mps_id)
     })
@@ -162,6 +216,9 @@ const handleSubmit = async () => {
       auto_compose_instruction: String(formData.value.auto_compose_instruction || ''),
       auto_compose_topk: Math.max(1, Number(formData.value.auto_compose_topk || 1)),
       auto_compose_wechat_mode: ['draft_only', 'draft_and_publish'].includes(formData.value.auto_compose_wechat_mode) ? formData.value.auto_compose_wechat_mode : 'draft_only',
+      wechat_account_id: String(formData.value.wechat_account_id || ''),
+      target_wechat_account_id: String(formData.value.wechat_account_id || ''),
+      auto_compose_wechat_account_id: String(formData.value.wechat_account_id || ''),
       csdn_publish_topk: Math.max(1, Number(formData.value.csdn_publish_topk || 3)),
       mps_id: JSON.stringify(formData.value.mps_id || []),
     }
@@ -189,11 +246,15 @@ const rules = {
 }
 
 onMounted(() => {
+  loadWechatAccounts()
   // Read task type from route query (new task) or from task data (edit)
   const queryType = String(route.query.type || '')
   if (queryType === 'publish' || queryType === 'crawl') {
     taskType.value = queryType
     formData.value.task_type = queryType
+  }
+  if (taskType.value === 'publish') {
+    ensureDefaultWechatAccount()
   }
   if (route.params.id) {
     isEditMode.value = true
@@ -323,7 +384,7 @@ onMounted(() => {
           <!-- ③ 发布平台 -->
           <a-card title="发布平台" class="form-card">
             <a-alert type="info" style="margin-bottom: 16px">
-              勾选需要发布的平台。各平台需提前在个人中心完成配置。
+              勾选需要发布的平台。微信公众号需提前在发布账号管理中配置 AppID/AppSecret。
             </a-alert>
 
             <!-- 微信公众号草稿箱 -->
@@ -343,6 +404,29 @@ onMounted(() => {
                     ⚠️ 群发后粉丝立即可见且不可撤回，请确认内容无误
                   </div>
                 </a-form-item>
+                <a-form-item label="目标发布账号" style="margin-bottom: 8px">
+                  <a-select
+                    v-model="formData.wechat_account_id"
+                    :loading="wechatAccountsLoading"
+                    placeholder="选择公众号发布账号"
+                    allow-clear
+                  >
+                    <a-option
+                      v-for="account in enabledWechatAccounts"
+                      :key="getWechatAccountId(account)"
+                      :value="getWechatAccountId(account)"
+                    >
+                      {{ wechatAccountLabel(account) }}
+                    </a-option>
+                  </a-select>
+                  <div style="color: var(--color-text-3); font-size: 12px; margin-top: 4px;">
+                    默认账号会自动选中；AppSecret 不会在前端回显。
+                  </div>
+                </a-form-item>
+                <a-alert v-if="!enabledWechatAccounts.length" type="warning" :show-icon="false" style="margin-bottom: 8px">
+                  暂无可用公众号发布账号。
+                  <a-link @click="goWechatAccounts">前往发布账号管理</a-link>
+                </a-alert>
                 <a-form-item label="创作指令（可选）" style="margin-bottom: 0">
                   <a-textarea
                     v-model="formData.auto_compose_instruction"

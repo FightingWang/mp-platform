@@ -21,14 +21,23 @@ services:
     restart: unless-stopped
     ports:
       - "8001:8001"
-    env_file:
-      - ../.env.deploy
     environment:
+      PYTHON_BIN: python3
+      PIP_BIN: pip3
+      AUTO_RELOAD: "False"
+      BROWSER_TYPE: chromium
+      ENABLE_PROXY_POOL: "False"
       DB: postgresql://rss_user:pass123456@postgres:5432/we_mp_rss
       USERNAME: admin
       PASSWORD: admin@123
       APP_NAME: content-studio
       WEB_NAME: 商业化内容创作平台
+      MODELSCOPE_API_TOKEN: ${MODELSCOPE_API_TOKEN:-ms-e5a4df75-ca95-433f-a3f4-023ca20100e7}
+      MODELSCOPE_BASE_URL: ${MODELSCOPE_BASE_URL:-https://api-inference.modelscope.cn/v1}
+      MODELSCOPE_DEFAULT_MODEL: ${MODELSCOPE_DEFAULT_MODEL:-Qwen/Qwen3-235B-A22B-Instruct-2507}
+      MODELSCOPE_TIMEOUT_SECONDS: ${MODELSCOPE_TIMEOUT_SECONDS:-60}
+      MODELSCOPE_MAX_RETRY: ${MODELSCOPE_MAX_RETRY:-1}
+      MODELSCOPE_MAX_TOKENS: ${MODELSCOPE_MAX_TOKENS:-8192}
     volumes:
       - ./data:/app/data
     depends_on:

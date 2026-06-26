@@ -13,6 +13,8 @@ import MessageTaskList from '../views/MessageTaskList.vue'
 import MessageTaskForm from '../views/MessageTaskForm.vue'
 import NovelReader from '../views/NovelReader.vue'
 import AiStudio from '../views/AiStudio.vue'
+import HighQualityCompose from '../views/HighQualityCompose.vue'
+import HotTopicPool from '../views/HotTopicPool.vue'
 import PlanManagement from '../views/PlanManagement.vue'
 import BillingCenter from '../views/BillingCenter.vue'
 import AnalyticsDashboard from '../views/AnalyticsDashboard.vue'
@@ -144,6 +146,22 @@ const routes = [
         }
       },
       {
+        path: 'workspace/high-quality-compose',
+        name: 'HighQualityCompose',
+        component: HighQualityCompose,
+        meta: {
+          requiresAuth: true
+        }
+      },
+      {
+        path: 'workspace/hot-topics',
+        name: 'HotTopicPool',
+        component: HotTopicPool,
+        meta: {
+          requiresAuth: true
+        }
+      },
+      {
         path: 'workspace/draftbox',
         redirect: '/workspace/studio',
       },
@@ -247,6 +265,7 @@ const router = createRouter({
 const canonicalPathMap: Record<string, string> = {
   '/add-subscription': '/workspace/subscriptions',
   '/ai/studio': '/workspace/studio',
+  '/hot-topics': '/workspace/hot-topics',
   '/draftbox': '/workspace/studio',
   '/workspace/draftbox': '/workspace/studio',
   '/billing': '/workspace/billing',

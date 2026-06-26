@@ -33,6 +33,9 @@ from core.ai_service import (
     serialize_publish_task,
     process_pending_publish_tasks,
     process_publish_task,
+    list_content_categories,
+    run_high_quality_generation,
+    serialize_article_generation_task,
     summarize_activity_metrics,
     get_platform_prompts_overview,
     save_user_prompt_override,
@@ -58,6 +61,11 @@ from core.plan_service import (
     get_plan_catalog,
 )
 from core.wechat_auth_service import has_wechat_auth
+from core.wechat_publish_account_service import (
+    list_publish_accounts,
+    resolve_wechat_publish_credentials,
+    serialize_publish_account,
+)
 from .base import success_response
 from core.log import get_logger
 from core.events import log_event, E
@@ -85,7 +93,7 @@ def _should_enqueue_publish_retry(message: str, raw: dict) -> bool:
 
 
 def _wechat_profile_setup_hint() -> str:
-    return "请先在个人中心填写公众号 AppID 与 AppSecret（个人中心 -> 修改个人信息）后再同步"
+    return "请先在公众号管理中添加发布账号后再同步"
 
 
 def _build_delivery_extra(raw: dict) -> Dict[str, object]:
@@ -126,6 +134,33 @@ def _resolve_wechat_openapi_credentials(user: Optional[DBUser], app_id: str, app
     if profile_app_id and profile_app_secret:
         return profile_app_id, profile_app_secret, "profile"
     return "", "", "missing"
+
+
+def _resolve_wechat_publish_target(
+    session,
+    owner_id: str,
+    user: Optional[DBUser],
+    account_id: str,
+    app_id: str,
+    app_secret: str,
+):
+    return resolve_wechat_publish_credentials(
+        session=session,
+        owner_id=owner_id,
+        user=user,
+        account_id=account_id,
+        app_id=app_id,
+        app_secret=app_secret,
+    )
+
+
+def _merge_delivery_extra(raw: dict, target_meta: Dict[str, object]) -> Dict[str, object]:
+    extra = _build_delivery_extra(raw)
+    for key, value in (target_meta or {}).items():
+        if value in [None, ""]:
+            continue
+        extra[key] = value
+    return extra
 
 
 def _serialize_plan(plan: dict) -> dict:
@@ -246,6 +281,8 @@ class DraftPublishRequest(BaseModel):
     sync_to_wechat: bool = Field(default=True)
     queue_on_fail: bool = Field(default=True)
     max_retries: int = Field(default=3, ge=1, le=8)
+    wechat_account_id: str = Field(default="", max_length=255)
+    target_wechat_account_id: str = Field(default="", max_length=255)
     wechat_app_id: str = Field(default="", max_length=128)
     wechat_app_secret: str = Field(default="", max_length=256)
     items: List[DraftPublishItem] = Field(default_factory=list)
@@ -285,6 +322,8 @@ class DraftSyncRequest(BaseModel):
     platform: str = Field(default="wechat", max_length=32)
     queue_on_fail: bool = Field(default=True)
     max_retries: int = Field(default=3, ge=1, le=8)
+    wechat_account_id: str = Field(default="", max_length=255)
+    target_wechat_account_id: str = Field(default="", max_length=255)
     wechat_app_id: str = Field(default="", max_length=128)
     wechat_app_secret: str = Field(default="", max_length=256)
 
@@ -306,6 +345,26 @@ class ManualDraftCreateRequest(BaseModel):
     content: str = Field(default="", max_length=100000)
     platform: str = Field(default="wechat", max_length=32)
     article_id: str = Field(default="", max_length=128)
+
+
+class HighQualityGenerationRequest(BaseModel):
+    category: str = Field(default="", max_length=255)
+    category_id: str = Field(default="", max_length=255)
+    category_name: str = Field(default="", max_length=100)
+    topic: str = Field(default="", max_length=300)
+    material: str = Field(default="", max_length=20000)
+    instruction: str = Field(default="", max_length=4000)
+    platform: str = Field(default="wechat", max_length=32)
+    style: str = Field(default="专业深度", max_length=64)
+    length: str = Field(default="medium", max_length=32)
+    audience: str = Field(default="", max_length=200)
+    candidate_count: int = Field(default=5, ge=1, le=10)
+    min_quality_score: int = Field(default=80, ge=1, le=100)
+    sync_to_wechat: bool = Field(default=False)
+    wechat_account_id: str = Field(default="", max_length=255)
+    target_wechat_account_id: str = Field(default="", max_length=255)
+    wechat_app_id: str = Field(default="", max_length=128)
+    wechat_app_secret: str = Field(default="", max_length=256)
 
 
 @router.get("/profile", summary="获取AI配置（平台统一）")
@@ -359,6 +418,12 @@ async def plan_catalog(current_user: dict = Depends(get_current_user)):
     return success_response(get_plan_catalog())
 
 
+@router.get("/high-quality/categories", summary="获取高质量创作内容类目")
+async def high_quality_categories(current_user: dict = Depends(get_current_user)):
+    session = DB.get_session()
+    return success_response(list_content_categories(session, _owner(current_user)))
+
+
 @router.get("/workbench/overview", summary="获取创作中台概览")
 async def workbench_overview(current_user: dict = Depends(get_current_user)):
     session = DB.get_session()
@@ -407,6 +472,7 @@ async def workbench_overview(current_user: dict = Depends(get_current_user)):
             "https://mp.weixin.qq.com/",
         )
     ).strip()
+    publish_accounts = [serialize_publish_account(item) for item in list_publish_accounts(session, owner_id)]
 
     return success_response({
         "plan": _serialize_plan(plan),
@@ -442,6 +508,8 @@ async def workbench_overview(current_user: dict = Depends(get_current_user)):
                 str(getattr(user, "wechat_app_id", "") or "").strip()
                 and str(getattr(user, "wechat_app_secret", "") or "").strip()
             ),
+            "accounts": publish_accounts,
+            "account_count": len(publish_accounts),
             "hint": _wechat_profile_setup_hint(),
         },
         "wechat_whitelist": {
@@ -566,15 +634,18 @@ async def sync_draft(
     user = session.query(DBUser).filter(DBUser.username == owner_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
-    wechat_app_id, wechat_app_secret, source = _resolve_wechat_openapi_credentials(
+    credential = _resolve_wechat_publish_target(
+        session=session,
+        owner_id=owner_id,
         user=user,
+        account_id=payload.wechat_account_id or payload.target_wechat_account_id,
         app_id=payload.wechat_app_id,
         app_secret=payload.wechat_app_secret,
     )
-    if source == "partial_request":
-        raise HTTPException(status_code=400, detail="AppID 与 AppSecret 需要同时填写")
-    if not wechat_app_id or not wechat_app_secret:
-        raise HTTPException(status_code=400, detail=_wechat_profile_setup_hint())
+    if credential.source == "partial_request":
+        raise HTTPException(status_code=400, detail=credential.message or "AppID 与 AppSecret 需要同时填写")
+    if not credential.ok():
+        raise HTTPException(status_code=400, detail=credential.message or _wechat_profile_setup_hint())
     can_sync, reason, _ = validate_ai_action(user, mode="create", publish_to_wechat=True)
     if not can_sync:
         raise HTTPException(status_code=403, detail=reason)
@@ -599,8 +670,8 @@ async def sync_draft(
         [item],
         owner_id=owner_id,
         session=session,
-        wechat_app_id=wechat_app_id,
-        wechat_app_secret=wechat_app_secret,
+        wechat_app_id=credential.app_id,
+        wechat_app_secret=credential.app_secret,
     )
     queued_task = None
     # 官方接口模式（pipeline 同款）暂不进重试队列，避免缺少密钥上下文。
@@ -631,7 +702,7 @@ async def sync_draft(
         message=message,
         source="draft_sync_action",
         task_id=str(queued_task.get("id") if isinstance(queued_task, dict) else ""),
-        extra=_build_delivery_extra(raw),
+        extra=_merge_delivery_extra(raw, credential.meta()),
     )
     session.commit()
     return success_response(
@@ -642,6 +713,7 @@ async def sync_draft(
                 "message": message,
                 "raw": raw,
                 "queued": 1 if queued_task else 0,
+                "account": credential.meta(),
             },
             "queued_task": queued_task,
             "draft": updated_draft,
@@ -906,17 +978,22 @@ async def publish_draft(article_id: str, payload: DraftPublishRequest, current_u
         "queued": 0,
     }
     wechat_attempted = False
+    wechat_target_meta: Dict[str, object] = {}
 
     if payload.sync_to_wechat:
-        wechat_app_id, wechat_app_secret, source = _resolve_wechat_openapi_credentials(
+        credential = _resolve_wechat_publish_target(
+            session=session,
+            owner_id=owner_id,
             user=user,
+            account_id=payload.wechat_account_id or payload.target_wechat_account_id,
             app_id=payload.wechat_app_id,
             app_secret=payload.wechat_app_secret,
         )
-        if source == "partial_request":
-            wechat_result["message"] = "已保存本地草稿，公众号同步未执行：AppID 与 AppSecret 需要同时填写"
-        elif not wechat_app_id or not wechat_app_secret:
-            wechat_result["message"] = f"已保存本地草稿，公众号同步未执行：{_wechat_profile_setup_hint()}"
+        wechat_target_meta = credential.meta()
+        if credential.source == "partial_request":
+            wechat_result["message"] = f"已保存本地草稿，公众号同步未执行：{credential.message or 'AppID 与 AppSecret 需要同时填写'}"
+        elif not credential.ok():
+            wechat_result["message"] = f"已保存本地草稿，公众号同步未执行：{credential.message or _wechat_profile_setup_hint()}"
         else:
             ok, reason, _ = validate_ai_action(user, mode="create", publish_to_wechat=True)
             if not ok:
@@ -927,8 +1004,8 @@ async def publish_draft(article_id: str, payload: DraftPublishRequest, current_u
                     publish_items,
                     owner_id=owner_id,
                     session=session,
-                    wechat_app_id=wechat_app_id,
-                    wechat_app_secret=wechat_app_secret,
+                    wechat_app_id=credential.app_id,
+                    wechat_app_secret=credential.app_secret,
                 )
                 wechat_result = {
                     "requested": True,
@@ -936,6 +1013,7 @@ async def publish_draft(article_id: str, payload: DraftPublishRequest, current_u
                     "message": message,
                     "raw": raw,
                     "queued": 0,
+                    "account": wechat_target_meta,
                 }
                 # 官方接口模式（pipeline 同款）暂不进重试队列，避免缺少密钥上下文。
                 can_enqueue = False
@@ -977,7 +1055,10 @@ async def publish_draft(article_id: str, payload: DraftPublishRequest, current_u
                 message=str(wechat_result.get("message") or ""),
                 source="publish_action",
                 task_id=queued_task_id,
-                extra=_build_delivery_extra(wechat_result.get("raw") if isinstance(wechat_result, dict) else {}),
+                extra=_merge_delivery_extra(
+                    wechat_result.get("raw") if isinstance(wechat_result, dict) else {},
+                    wechat_target_meta,
+                ),
             )
             synced_locals.append(updated or row)
         local_records = synced_locals
@@ -992,6 +1073,157 @@ async def publish_draft(article_id: str, payload: DraftPublishRequest, current_u
         "queued_tasks": queued_tasks,
         "plan": _serialize_plan(plan),
     })
+
+
+@router.post("/articles/{article_id}/high-quality-generate", summary="AI 高质量创作闭环")
+async def high_quality_generate(
+    article_id: str,
+    payload: HighQualityGenerationRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    session = DB.get_session()
+    owner_id = _owner(current_user)
+    article = session.query(Article).filter(
+        Article.id == article_id,
+        Article.owner_id == owner_id,
+        Article.status != DATA_STATUS.DELETED,
+    ).first()
+    if not article:
+        raise HTTPException(status_code=404, detail="文章不存在")
+
+    user = session.query(DBUser).filter(DBUser.username == owner_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    ok, reason, _ = validate_ai_action(user, mode="create", publish_to_wechat=payload.sync_to_wechat)
+    if not ok:
+        raise HTTPException(status_code=403, detail=reason)
+    daily_usage = _daily_usage_snapshot(session, owner_id)
+    if daily_usage["remaining"] <= 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"今日 AI 调用次数已达上限（{daily_usage['limit']}次），请明天 00:00 后再试",
+        )
+
+    credential = None
+    can_sync_wechat = False
+    sync_skip_message = ""
+    if payload.sync_to_wechat:
+        credential = _resolve_wechat_publish_target(
+            session=session,
+            owner_id=owner_id,
+            user=user,
+            account_id=payload.wechat_account_id or payload.target_wechat_account_id,
+            app_id=payload.wechat_app_id,
+            app_secret=payload.wechat_app_secret,
+        )
+        if credential.source == "partial_request":
+            sync_skip_message = credential.message or "AppID 与 AppSecret 需要同时填写"
+        elif not credential.ok():
+            sync_skip_message = credential.message or _wechat_profile_setup_hint()
+        else:
+            can_sync_wechat = True
+
+    result = run_high_quality_generation(
+        session=session,
+        owner_id=owner_id,
+        article=article,
+        category_id=payload.category_id or payload.category,
+        category_name=payload.category_name,
+        topic=payload.topic,
+        instruction=payload.instruction,
+        platform=payload.platform,
+        style=payload.style,
+        length=payload.length,
+        audience=payload.audience,
+        material=payload.material,
+        candidate_count=payload.candidate_count,
+        sync_to_wechat=can_sync_wechat,
+        wechat_app_id=credential.app_id if credential and can_sync_wechat else "",
+        wechat_app_secret=credential.app_secret if credential and can_sync_wechat else "",
+        min_quality_score=payload.min_quality_score,
+    )
+
+    if payload.sync_to_wechat and not can_sync_wechat:
+        from core.models.article_generation_task import ArticleGenerationTask
+
+        task = session.query(ArticleGenerationTask).filter(ArticleGenerationTask.id == result.get("id")).first()
+        if task:
+            task.wechat_sync_status = "skipped"
+            task.wechat_sync_message = f"公众号同步未执行：{sync_skip_message}"
+            session.commit()
+            result = serialize_article_generation_task(task)
+        result["wechat_sync_status"] = "skipped"
+        result["wechat_sync_message"] = f"公众号同步未执行：{sync_skip_message}"
+
+    next_daily_usage = _consume_daily_ai_usage(session, owner_id, amount=1)
+    consume_ai_usage(user)
+    plan = get_user_plan_summary(user)
+    session.commit()
+    result["plan"] = _serialize_plan(plan)
+    result["daily_ai"] = next_daily_usage
+    return success_response(result, message="AI 高质量创作已完成")
+
+
+@router.post("/high-quality/tasks/run", summary="运行独立高质量创作任务")
+async def run_high_quality_task(
+    payload: HighQualityGenerationRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    session = DB.get_session()
+    owner_id = _owner(current_user)
+    user = session.query(DBUser).filter(DBUser.username == owner_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    topic = str(payload.topic or "").strip()
+    material = str(payload.material or payload.instruction or "").strip()
+    if not topic and not material:
+        raise HTTPException(status_code=400, detail="请填写主题或素材")
+
+    ok, reason, _ = validate_ai_action(user, mode="create", publish_to_wechat=payload.sync_to_wechat)
+    if not ok:
+        raise HTTPException(status_code=403, detail=reason)
+    daily_usage = _daily_usage_snapshot(session, owner_id)
+    if daily_usage["remaining"] <= 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"今日 AI 调用次数已达上限（{daily_usage['limit']}次），请明天 00:00 后再试",
+        )
+
+    class _ManualArticle:
+        pass
+
+    article = _ManualArticle()
+    article.id = f"high-quality-{owner_id}-{datetime.now().strftime('%Y%m%d%H%M%S%f')}"
+    article.title = topic or "高质量公众号创作"
+    article.content = material
+    article.description = ""
+
+    result = run_high_quality_generation(
+        session=session,
+        owner_id=owner_id,
+        article=article,
+        category_id=payload.category_id or payload.category,
+        category_name=payload.category_name,
+        topic=topic,
+        instruction=payload.instruction,
+        platform=payload.platform,
+        style=payload.style,
+        length=payload.length,
+        audience=payload.audience,
+        material=material,
+        candidate_count=payload.candidate_count,
+        sync_to_wechat=False,
+        min_quality_score=payload.min_quality_score,
+    )
+    next_daily_usage = _consume_daily_ai_usage(session, owner_id, amount=1)
+    consume_ai_usage(user)
+    plan = get_user_plan_summary(user)
+    session.commit()
+    result["plan"] = _serialize_plan(plan)
+    result["daily_ai"] = next_daily_usage
+    return success_response(result, message="高质量创作已完成")
 
 
 @router.post("/articles/{article_id}/analyze", summary="一键分析")

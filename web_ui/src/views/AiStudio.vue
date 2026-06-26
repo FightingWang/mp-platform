@@ -436,13 +436,33 @@
         <a-form-item label="封面图链接（可选）">
           <a-input v-model="publishForm.cover_url" placeholder="https://..." />
         </a-form-item>
-        <a-alert type="info" style="margin-bottom: 12px;">
-          公众号同步将自动读取个人中心中的 AppID/AppSecret（个人中心 -> 修改个人信息）。
-        </a-alert>
         <a-form-item label="同步公众号草稿箱">
           <a-switch v-model="publishForm.sync_to_wechat" />
           <span class="muted" style="margin-left: 8px;">关闭后只保存本地草稿箱</span>
         </a-form-item>
+        <template v-if="publishForm.sync_to_wechat">
+          <a-form-item label="目标发布账号">
+            <a-select
+              v-model="publishForm.wechat_account_id"
+              :loading="wechatAccountsLoading"
+              placeholder="选择公众号发布账号"
+              allow-clear
+            >
+              <a-option
+                v-for="account in enabledWechatAccounts"
+                :key="getWechatAccountId(account)"
+                :value="getWechatAccountId(account)"
+              >
+                {{ wechatAccountLabel(account) }}
+              </a-option>
+            </a-select>
+            <div class="muted" style="margin-top: 6px;">默认账号会自动选中；AppSecret 不会在前端回显。</div>
+          </a-form-item>
+          <a-alert v-if="!enabledWechatAccounts.length" type="warning" style="margin-bottom: 12px;">
+            暂无可用公众号发布账号，请先维护账号后再同步。
+            <a-link style="margin-left: 8px;" @click="goWechatAccounts">前往发布账号管理</a-link>
+          </a-alert>
+        </template>
         <a-form-item label="失败自动进入重试队列">
           <a-switch v-model="publishForm.queue_on_fail" />
         </a-form-item>
@@ -542,8 +562,26 @@
         <a-form-item label="封面图链接（可选）">
           <a-input v-model="draftSyncForm.cover_url" placeholder="https://..." />
         </a-form-item>
-        <a-alert type="info" style="margin-bottom: 12px;">
-          将自动读取个人中心中的 AppID/AppSecret；若未配置，后端会返回引导提示。
+        <a-form-item label="目标发布账号">
+          <a-select
+            v-model="draftSyncForm.wechat_account_id"
+            :loading="wechatAccountsLoading"
+            placeholder="选择公众号发布账号"
+            allow-clear
+          >
+            <a-option
+              v-for="account in enabledWechatAccounts"
+              :key="getWechatAccountId(account)"
+              :value="getWechatAccountId(account)"
+            >
+              {{ wechatAccountLabel(account) }}
+            </a-option>
+          </a-select>
+          <div class="muted" style="margin-top: 6px;">默认账号会自动选中；AppSecret 不会在前端回显。</div>
+        </a-form-item>
+        <a-alert v-if="!enabledWechatAccounts.length" type="warning" style="margin-bottom: 12px;">
+          暂无可用公众号发布账号，请先维护账号后再同步。
+          <a-link style="margin-left: 8px;" @click="goWechatAccounts">前往发布账号管理</a-link>
         </a-alert>
         <a-form-item label="失败自动进入重试队列">
           <a-switch v-model="draftSyncForm.queue_on_fail" />
@@ -754,6 +792,16 @@ import {
 } from '@/api/ai'
 import { getArticles } from '@/api/article'
 import { getSubscriptions } from '@/api/subscription'
+import {
+  getWechatAccountAppId,
+  getWechatAccountId,
+  getWechatAccountName,
+  isWechatAccountEnabled,
+  listWechatAccounts,
+  maskWechatAppId,
+  normalizeWechatAccountList,
+  type WeChatAccount,
+} from '@/api/wechatAccounts'
 import { loadRuntimeSettings } from '@/utils/runtime'
 
 import logoWechat from '@/assets/platform/wechat.svg'
@@ -812,6 +860,8 @@ const selectedDraftIds = ref<string[]>([])
 const publishQueue = ref<PublishTask[]>([])
 const articles = ref<any[]>([])
 const mps = ref<any[]>([])
+const wechatAccounts = ref<WeChatAccount[]>([])
+const wechatAccountsLoading = ref(false)
 const activeMpId = ref('')
 const searchText = ref('')
 const quickInstruction = ref('')
@@ -861,6 +911,7 @@ const draftEditForm = reactive({
 })
 const draftSyncForm = reactive({
   platform: 'wechat',
+  wechat_account_id: '',
   title: '',
   author: '',
   digest: '',
@@ -905,6 +956,7 @@ const publishVisible = ref(false)
 const publishLoading = ref(false)
 const publishForm = reactive({
   title: '',
+  wechat_account_id: '',
   author: '',
   digest: '',
   cover_url: '',
@@ -943,6 +995,11 @@ const sectionTabs = computed<SectionTab[]>(() => {
   ]
 })
 const isWechatAuthorized = computed(() => !!overview.wechat_auth?.authorized || !!globalWxAuthReady?.value)
+const enabledWechatAccounts = computed(() => wechatAccounts.value.filter((account) => isWechatAccountEnabled(account)))
+const defaultWechatAccountId = computed(() => {
+  const defaultAccount = enabledWechatAccounts.value.find((account) => !!account.is_default || !!account.default)
+  return getWechatAccountId(defaultAccount || enabledWechatAccounts.value[0])
+})
 const whitelistIps = computed<string[]>(() => {
   const raw = overview.wechat_whitelist?.ips
   if (!Array.isArray(raw)) return []
@@ -957,6 +1014,35 @@ const whitelistGuide = computed(() =>
 const whitelistDocUrl = computed(() =>
   String(overview.wechat_whitelist?.doc_url || 'https://mp.weixin.qq.com/')
 )
+
+const wechatAccountLabel = (account: WeChatAccount) => {
+  const name = getWechatAccountName(account) || '未命名账号'
+  const appId = maskWechatAppId(getWechatAccountAppId(account))
+  return `${name}（${appId}）${account.is_default || account.default ? ' 默认' : ''}`
+}
+
+const selectDefaultWechatAccount = (target: { wechat_account_id: string }) => {
+  if (target.wechat_account_id) return
+  target.wechat_account_id = defaultWechatAccountId.value || ''
+}
+
+const loadWechatAccounts = async () => {
+  wechatAccountsLoading.value = true
+  try {
+    const res = await listWechatAccounts({ page: 0, pageSize: 100, enabled: true })
+    wechatAccounts.value = normalizeWechatAccountList(res)
+    selectDefaultWechatAccount(publishForm)
+    selectDefaultWechatAccount(draftSyncForm)
+  } catch {
+    wechatAccounts.value = []
+  } finally {
+    wechatAccountsLoading.value = false
+  }
+}
+
+const goWechatAccounts = () => {
+  router.push('/wechat/mp')
+}
 
 const activityTrend = computed(() => overview.activity?.trend || [])
 const activitySuccessRateText = computed(() => {
@@ -1571,6 +1657,8 @@ const openDraftDetail = (draft: DraftRecord, syncQuery: boolean = true) => {
   draftEditForm.content = draft.content || ''
   const metadata = (draft.metadata || {}) as Record<string, any>
   draftSyncForm.platform = 'wechat'
+  draftSyncForm.wechat_account_id = String(metadata.wechat_account_id || metadata.target_wechat_account_id || '')
+  selectDefaultWechatAccount(draftSyncForm)
   draftSyncForm.title = draft.title || ''
   draftSyncForm.author = String(metadata.author || '')
   draftSyncForm.digest = String(metadata.digest || '')
@@ -1806,6 +1894,7 @@ const removeSelectedDrafts = async () => {
 const openDraftSync = () => {
   if (!currentDraft.value?.id) return
   draftSyncForm.title = currentDraft.value.title || ''
+  selectDefaultWechatAccount(draftSyncForm)
   draftSyncVisible.value = true
   openWhitelistReminder()
 }
@@ -1874,6 +1963,8 @@ const submitDraftSync = async () => {
       digest: draftSyncForm.digest,
       cover_url: draftSyncForm.cover_url,
       platform: draftSyncForm.platform,
+      wechat_account_id: draftSyncForm.wechat_account_id,
+      target_wechat_account_id: draftSyncForm.wechat_account_id,
       queue_on_fail: draftSyncForm.queue_on_fail,
       max_retries: draftSyncForm.max_retries,
     })
@@ -2222,6 +2313,7 @@ const openPublish = () => {
   publishForm.digest = ''
   publishForm.cover_url = firstResultImageUrl()
   publishForm.sync_to_wechat = true
+  publishForm.wechat_account_id = defaultWechatAccountId.value || publishForm.wechat_account_id || ''
   publishForm.queue_on_fail = true
   publishForm.max_retries = 3
   publishVisible.value = true
@@ -2249,6 +2341,8 @@ const submitPublish = async () => {
       mode: resultData.mode,
       platform: createForm.platform,
       sync_to_wechat: publishForm.sync_to_wechat,
+      wechat_account_id: publishForm.wechat_account_id,
+      target_wechat_account_id: publishForm.wechat_account_id,
       queue_on_fail: publishForm.queue_on_fail,
       max_retries: publishForm.max_retries,
     })
@@ -2271,7 +2365,7 @@ const submitPublish = async () => {
 }
 
 const refreshAll = async () => {
-  await Promise.all([refreshOverview(), fetchArticles(), fetchDrafts(), fetchPublishQueue()])
+  await Promise.all([refreshOverview(), fetchArticles(), fetchDrafts(), fetchPublishQueue(), loadWechatAccounts()])
 }
 
 const restoreFromRouteQuery = () => {
@@ -2328,7 +2422,9 @@ watch(draftDetailVisible, (visible) => {
 watch(
   () => publishForm.sync_to_wechat,
   (enabled) => {
-    if (enabled && publishVisible.value) openWhitelistReminder()
+    if (!enabled) return
+    selectDefaultWechatAccount(publishForm)
+    if (publishVisible.value) openWhitelistReminder()
   }
 )
 
